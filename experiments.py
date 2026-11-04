@@ -93,6 +93,7 @@ def run_pca_baseline(Xn_fit, Xva, Xte, yva, yte, n_components, seed, label=None)
 
 
 def main():
+    t_start = time.perf_counter()
     for d in (config.MODELS_DIR, config.RUNS_DIR):
         os.makedirs(d, exist_ok=True)
     log(f"硬件与环境: {config.HARDWARE_NOTE}")
@@ -290,7 +291,7 @@ def main():
     df_pca.to_csv(os.path.join(res_dir, "pca_baseline.csv"), index=False)
     df_pca_v.to_csv(os.path.join(res_dir, "pca_feature_ablation.csv"), index=False)
 
-    mf["timing"]["total_sec"] = round(time.perf_counter(), 2)
+    mf["timing"]["total_sec"] = round(time.perf_counter() - t_start, 2)
     mf["algo_comparison"] = df_main[["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
     mf["consistency"] = consistency
     manifest_mod.save(mf, os.path.join(run_dir, "manifest.json"))
