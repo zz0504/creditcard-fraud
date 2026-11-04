@@ -101,7 +101,41 @@ hr { border-color: var(--hud-line); }
   box-shadow: 1px 0 28px rgba(0, 229, 255, .06);
 }
 [data-testid="stSidebar"] * { color: #c9d7f2; }
-[data-testid="stSidebar"] label:hover { color: var(--cyan-soft); }
+
+/* 侧栏模块化导航 */
+.hud-nav-header {
+  font-family: var(--mono); font-size: .7rem; letter-spacing: 3px;
+  color: #5f7bab; text-transform: uppercase;
+  border-bottom: 1px solid var(--hud-line);
+  padding-bottom: 8px; margin: 4px 0 14px;
+}
+[data-testid="stSidebar"] [data-testid="stElementContainer"] { width: 100%; }
+[data-testid="stSidebar"] [data-testid="stElementContainer"] button[data-testid^="stBaseButton-"] {
+  width: 100%; display: flex; align-items: center; justify-content: flex-start;
+  text-align: left; font-family: var(--mono); font-size: .92em; letter-spacing: 1.5px;
+  color: #9fb6e8;
+  background: linear-gradient(180deg, rgba(16, 26, 50, .75), rgba(10, 16, 33, .75));
+  border: 1px solid rgba(56, 189, 248, .16);
+  border-left: 3px solid rgba(56, 189, 248, .35);
+  border-radius: 6px; padding: 11px 14px; margin-bottom: 8px;
+  transition: all .22s ease;
+}
+[data-testid="stSidebar"] button[data-testid^="stBaseButton-"]:hover {
+  border-color: rgba(0, 229, 255, .45); border-left-color: var(--cyan);
+  color: #cfe9ff; box-shadow: 0 0 14px rgba(0, 229, 255, .15); transform: none;
+}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] {
+  border-color: rgba(0, 229, 255, .55); border-left: 3px solid var(--cyan);
+  background: linear-gradient(90deg, rgba(0, 229, 255, .14), rgba(16, 26, 50, .8) 55%);
+  color: #d6f6ff;
+  box-shadow: 0 0 18px rgba(0, 229, 255, .18), inset 0 0 24px rgba(0, 229, 255, .05);
+}
+.hud-nav-status {
+  font-family: var(--mono); font-size: .74rem; letter-spacing: 2px;
+  color: var(--cyan-soft); margin-top: 8px; padding: 8px 12px;
+  border: 1px dashed rgba(0, 229, 255, .35); border-radius: 6px;
+  text-shadow: 0 0 10px rgba(0, 229, 255, .35);
+}
 
 /* 指标卡：HUD 角标面板 */
 [data-testid="stMetric"] {
@@ -238,15 +272,29 @@ def record_dataset(sha, n_rows, n_fraud):
 
 # ---------------- 会话状态 ----------------
 
-_defaults = dict(df=None, pkg=None, result=None,
+_defaults = dict(df=None, pkg=None, result=None, page="数据导入",
                  data_key=None, deduped=False,      # 数据导入：内容键 + 去重状态
                  pkg_id=None, score_cache=None)     # 交易检测：模型标识 + 评分缓存
 for _k, _v in _defaults.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
-page = st.sidebar.radio("导航", ["数据导入", "模型管理", "交易检测", "结果分析"])
+# ---------------- 侧栏：模块化导航 ----------------
+
+NAV_MODULES = [("01", "📦", "数据导入"), ("02", "🧠", "模型管理"),
+               ("03", "🎯", "交易检测"), ("04", "📊", "结果分析")]
+
+st.sidebar.markdown('<div class="hud-nav-header">◈ SYSTEM MODULES</div>',
+                    unsafe_allow_html=True)
+for _idx, _icon, _name in NAV_MODULES:
+    if st.sidebar.button(f"{_idx}  {_icon}  {_name}", key=f"nav_{_name}",
+                         type="primary" if st.session_state.page == _name else "secondary"):
+        st.session_state.page = _name
+        st.rerun()  # 重渲染导航，使激活态立即指向新模块
+st.sidebar.markdown(f'<div class="hud-nav-status">▸ ACTIVE · {st.session_state.page}</div>',
+                    unsafe_allow_html=True)
 st.sidebar.caption("教学与研究原型：输出供人工复核的可疑交易提示，不接入真实支付清算。")
+page = st.session_state.page
 
 
 # ---------------- 数据导入 ----------------
