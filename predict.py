@@ -3,6 +3,11 @@
 
 纪律：推理只调用 transform 与评分函数，不重新 fit 缩放器；
 同一模型包下逐条与批量评分结果一致（experiments.py 中有校验）。
+
+v1.1 修复（优化方案 §二.2 / §二.3 / §三.3）：
+- check_columns 增加 Amount 非负、Class（存在时）0/1 校验；
+- 新增 apply_threshold：对已评分结果原子更新 threshold 与 is_suspicious，
+  界面调阈值、图表、导出与运行记录引用同一结果对象，不再重复评分。
 """
 
 import os
@@ -18,20 +23,40 @@ def load_model(path: str) -> dict:
     return train.load_package(path)
 
 
-def check_columns(df: pd.DataFrame) -> None:
-    """输入须包含 29 个特征列；缺列明确报错（不静默删除）。"""
+def check_columns(df: pd.DataFrame, require_class: bool = False) -> None:
+    """输入须包含 29 个特征列；缺列明确报错（不静默删除）。
+
+    同时校验：所有特征列为有限数值；Amount 非负；Class 列存在时取值须为 0/1。
+    require_class=True 时额外要求 Class 列必须存在。
+    """
+    if df is None or len(df) == 0:
+        raise ValueError("输入为空表或零行")
     missing = [c for c in features.FEATURE_COLS if c not in df.columns]
     if missing:
         raise ValueError(f"输入缺少特征列: {missing}")
+
     for c in features.FEATURE_COLS:
-        converted = pd.to_numeric(df[c], errors="coerce")
-        bad = df.index[np.isnan(converted) | ~np.isfinite(converted)].tolist()
+        converted = pd.to_numeric(df[c], errors="coerce").astype(float)
+        bad = df.index[converted.isna() | ~np.isfinite(converted)].tolist()
         if bad:
             raise ValueError(f"特征列 {c} 第 {bad[:10]} 行存在非数值/非有限值")
 
+    amt = pd.to_numeric(df["Amount"], errors="coerce").astype(float)
+    neg = df.index[amt < 0].tolist()
+    if neg:
+        raise ValueError(f"Amount 存在负值，行号 {neg[:10]}（真实交易金额不得为负）")
+
+    if "Class" in df.columns:
+        cls = pd.to_numeric(df["Class"], errors="coerce")
+        bad_cls = df.index[~cls.isin([0, 1])].tolist()
+        if bad_cls:
+            raise ValueError(f"Class 列存在非 0/1 值，行号 {bad_cls[:10]}")
+    elif require_class:
+        raise ValueError("输入缺少 Class 列（require_class=True）")
+
 
 def score_dataframe(df: pd.DataFrame, pkg: dict, threshold: float | None = None) -> pd.DataFrame:
-    """批量评分：返回原行 + anomaly_score / is_suspicious / model_version。"""
+    """批量评分：返回原行 + anomaly_score / is_suspicious / threshold / model_version。"""
     check_columns(df)
     X = features.transform(df, pkg["scaler"], pkg["log_amount"])
     if pkg["kind"] == "lr":
@@ -44,6 +69,18 @@ def score_dataframe(df: pd.DataFrame, pkg: dict, threshold: float | None = None)
     out["is_suspicious"] = scores >= tau
     out["threshold"] = tau
     out["model_version"] = f"{pkg['kind']}-{pkg['config']}-seed{pkg['seed']}"
+    return out
+
+
+def apply_threshold(result_df: pd.DataFrame, tau: float) -> pd.DataFrame:
+    """对已评分结果原子应用新阈值：threshold 与 is_suspicious 一起更新并返回新对象。
+
+    界面/导出/运行记录应引用同一返回对象，保证三者一致；不修改入参。
+    """
+    tau = float(tau)
+    out = result_df.copy()
+    out["threshold"] = tau
+    out["is_suspicious"] = out["anomaly_score"].to_numpy() >= tau
     return out
 
 

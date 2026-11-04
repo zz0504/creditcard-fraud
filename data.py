@@ -6,6 +6,13 @@
 - 训练数据全字段去重保留首条（缺唯一交易号，仅为防重复样本影响实验的约定）；
 - 按 Time 固定边界切分，相同 Time 不跨集合；
 - Class 仅作标签，不作为输入特征。
+
+v1.1 修复（优化方案 §二.3 / §三.1）：
+- Class 的 0/1 检查基于原始值（在调用方 cast int 之前），0.7 等不再被截断混入；
+- Amount 先统一 pd.to_numeric 转换，再做有限性/非负检查，字符串金额不再触发 TypeError；
+- 显式拒绝空表/零行、重复列名；
+- require_class=False 时不再要求 Class 列（修复旧逻辑仍强制 Class 的问题）；
+- load_and_prepare 顺序改为 validate(原始) → cast(Class=int) → 去重 → 划分。
 """
 
 import hashlib
@@ -17,6 +24,7 @@ import config
 
 V_COLS = [f"V{i}" for i in range(1, 29)]
 REQUIRED_COLS = ["Time"] + V_COLS + ["Amount", "Class"]
+FEATURE_ONLY_COLS = ["Time"] + V_COLS + ["Amount"]  # 预测模式（require_class=False）所需
 
 
 def sha256_of(path: str, chunk_size: int = 1 << 20) -> str:
@@ -31,32 +39,44 @@ def sha256_of(path: str, chunk_size: int = 1 << 20) -> str:
 
 
 def validate(df: pd.DataFrame, require_class: bool = True, max_bad: int = 20) -> dict:
-    """字段与数值核验；返回报告（含前 max_bad 个坏行的行号与原因）。"""
+    """字段与数值核验（基于原始值；调用方不得先对 Class 做 astype(int)）。
+
+    返回 dict(ok, problems, n_rows)；problems 含前 max_bad 个坏行行号与原因。
+    无效输入只返回报告，不抛 TypeError。
+    """
     problems = []
 
     def bad(reason, rows):
         for r in rows[:max_bad]:
             problems.append(f"行 {r}: {reason}")
 
-    missing = [c for c in REQUIRED_COLS if c not in df.columns]
-    if require_class and "Class" not in df.columns:
-        missing.append("Class")
+    if df is None or len(df) == 0:
+        return dict(ok=False, problems=["输入为空表或零行"], n_rows=0)
+
+    dup = df.columns[df.columns.duplicated()].tolist()
+    if dup:
+        return dict(ok=False, problems=[f"存在重复列名: {sorted(set(dup))}"], n_rows=len(df))
+
+    need = REQUIRED_COLS if require_class else FEATURE_ONLY_COLS
+    missing = [c for c in need if c not in df.columns]
     if missing:
         return dict(ok=False, problems=[f"缺少列: {missing}"], n_rows=len(df))
 
-    num_cols = ["Time"] + V_COLS + ["Amount"]
-    for c in num_cols:
-        converted = pd.to_numeric(df[c], errors="coerce")
-        bad_rows = df.index[np.isnan(converted) | ~np.isfinite(converted)].tolist()
+    for c in FEATURE_ONLY_COLS:
+        conv = pd.to_numeric(df[c], errors="coerce").astype(float)
+        bad_rows = df.index[conv.isna() | ~np.isfinite(conv)].tolist()
         if bad_rows:
             bad(f"列 {c} 存在非数值/非有限值", bad_rows)
-    bad_amount = df.index[df["Amount"] < 0].tolist()
-    if bad_amount:
-        bad("Amount 为负", bad_amount)
+        if c == "Amount":
+            neg = df.index[conv < 0].tolist()
+            if neg:
+                bad("Amount 为负", neg)
+
     if "Class" in df.columns:
-        bad_cls = df.index[~df["Class"].isin([0, 1])].tolist()
+        cls = pd.to_numeric(df["Class"], errors="coerce")
+        bad_cls = df.index[~cls.isin([0, 1])].tolist()
         if bad_cls:
-            bad("Class 取值不是 0/1", bad_cls)
+            bad("Class 取值不是 0/1（按原始值判定，未做整数截断）", bad_cls)
 
     return dict(ok=len(problems) == 0, problems=problems, n_rows=len(df))
 
@@ -87,12 +107,12 @@ def time_split(df: pd.DataFrame) -> dict:
 
 
 def load_and_prepare(path: str = config.DATA_PATH, log=print) -> dict:
-    """完整入口：核验 → 去重 → 时间划分。返回 splits 与全部报告。"""
+    """完整入口：validate(原始) → cast(Class=int) → 去重 → 时间划分。"""
     df = pd.read_csv(path)
-    df["Class"] = df["Class"].astype(int)
     v = validate(df)
     if not v["ok"]:
         raise ValueError("数据核验失败: " + "; ".join(v["problems"]))
+    df["Class"] = pd.to_numeric(df["Class"]).astype(int)
     digest = sha256_of(path)
     df2, dedup_report = dedup_keep_first(df)
     parts = time_split(df2)
