@@ -1,0 +1,16 @@
+# 环境
+.venv/
+__pycache__/
+*.pyc
+
+# 大数据 / 生成物（不入库，经 manifest SHA-256 关联）
+models/
+outputs/
+app.db
+
+# 系统
+.DS_Store
+
+# 非代码材料目录
+codex审计/
+fresh-projects/

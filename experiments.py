@@ -1,0 +1,253 @@
+# -*- coding: utf-8 -*-
+"""实验主流程（experiments.py）：一次性执行任务书要求的全部必做实验。
+
+实验清单（策划案 §五.2）：
+  1 算法比较   全量 IF / 20k IF / 20k LOF / 逻辑回归（监督参照）
+  2 训练方式   正常样本 IF vs 混合样本 IF
+  3 特征消融   Amount 原值 vs log1p（其余一致）
+  4 阈值分析   固定主模型的多个验证集阈值 → 测试集告警/召回/误报变化
+  5 随机性分析 IF 与参考集抽样 3 个预设种子（42/52/62）报均值与波动
+另含：逐条与批量评分一致性校验、图表输出、模型包保存、summary.md。
+
+运行：python experiments.py
+"""
+
+import json
+import os
+import time
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+import config
+import data
+import evaluate
+import features
+import predict
+import train
+
+plt.rcParams["font.sans-serif"] = ["PingFang SC", "Heiti TC", "Arial Unicode MS"]
+plt.rcParams["axes.unicode_minus"] = False
+
+METRIC_KEYS = ["alerts", "TP", "FP", "FN", "TN", "precision", "recall", "F1", "F2", "FPR"]
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def run_locked_model(name, kind, model, fit_sec, scope, seed, cfg, Xva, yva, Xte, yte, rows):
+    """对锁定配置：验证集取 F2 阈值，测试集一次性评价，返回分数与阈值。"""
+    s_va, _ = train.score_with_timing(model, Xva, kind)
+    s_te, t_te = train.score_with_timing(model, Xte, kind)
+    tau = evaluate.f2_threshold(yva, s_va)
+    m = evaluate.metrics_at(yte, s_te, tau)
+    rows.append(dict(model=name, train_scope=scope, config=str(cfg), seed=seed,
+                     threshold=round(tau, 6), val_ap=evaluate.ap(yva, s_va),
+                     test_ap=evaluate.ap(yte, s_te),
+                     test_trapz_pr_auc=evaluate.trapz_pr_auc(yte, s_te),
+                     fit_sec=round(fit_sec, 2), predict_sec_test=round(t_te, 2),
+                     **{k: m[k] for k in METRIC_KEYS}))
+    return s_va, s_te, tau
+
+
+def main():
+    for d in (config.MODELS_DIR, config.RESULTS_DIR, config.FIGURES_DIR):
+        os.makedirs(d, exist_ok=True)
+    log(f"硬件与环境: {config.HARDWARE_NOTE}")
+
+    # ---------------- 数据 ----------------
+    d = data.load_and_prepare(config.DATA_PATH, log=log)
+    train_df, val_df, test_df = d["splits"]["train"], d["splits"]["val"], d["splits"]["test"]
+    ytr, yva, yte = (p["Class"].to_numpy() for p in (train_df, val_df, test_df))
+    normal_mask = ytr == 0
+    log(f"训练正常样本 {normal_mask.sum()} 条（仅此类参与主实验 IF/LOF 拟合）")
+
+    # ---------------- 特征（缩放器只在训练正常样本 fit） ----------------
+    Xtr, scaler = features.make_training_matrix(train_df, normal_mask, log_amount=True)
+    Xn = Xtr[normal_mask]
+    Xva = features.transform(val_df, scaler, True)
+    Xte = features.transform(test_df, scaler, True)
+
+    # ---------------- 验证集选型（锁定配置） ----------------
+    log("IF 配置选择（验证集 AP）")
+    if_cfg, _ = train.select_if_config(Xn, Xva, yva, config.SEEDS[0], log=log)
+    ref_idx = train.subsample_normal_indices(ytr, config.LOF_REF_SIZE, config.SEEDS[0])
+    Xn_ref = Xtr[ref_idx]
+    log(f"参考子样本: 训练正常样本中固定抽取 {len(ref_idx)} 条（seed={config.SEEDS[0]}，索引随模型包保存）")
+    lof_nn, _ = train.select_lof_neighbors(Xn_ref, Xva, yva, log=log)
+
+    # ---------------- 实验 1：算法比较（锁定后测试集一次性评价） ----------------
+    log("实验 1 算法比较")
+    rows = []
+    m_if, t_if = train.fit_with_timing(train.make_iforest(*if_cfg, config.SEEDS[0]), Xn)
+    s_va_if, s_te_if, tau_if = run_locked_model("IF-full(正常样本)", "iforest", m_if, t_if,
+                                                "normals_only", config.SEEDS[0], dict(zip(("n_estimators", "max_samples"), if_cfg)), Xva, yva, Xte, yte, rows)
+    m_if20, t_if20 = train.fit_with_timing(train.make_iforest(*if_cfg, config.SEEDS[0]), Xn_ref)
+    run_locked_model("IF-20k(正常样本)", "iforest", m_if20, t_if20, "normals_20k", config.SEEDS[0], dict(zip(("n_estimators", "max_samples"), if_cfg)), Xva, yva, Xte, yte, rows)
+    m_lof, t_lof = train.fit_with_timing(train.make_lof(lof_nn), Xn_ref)
+    s_va_lof, s_te_lof, tau_lof = run_locked_model("LOF-20k(novelty)", "lof", m_lof, t_lof,
+                                                   "normals_20k", config.SEEDS[0], dict(n_neighbors=lof_nn), Xva, yva, Xte, yte, rows)
+    m_lr, t_lr = train.fit_with_timing(train.make_lr(config.SEEDS[0]), Xtr, ytr)  # 完整训练集含标签
+    s_va_lr, s_te_lr, tau_lr = run_locked_model("LR(监督参照)", "lr", m_lr, t_lr,
+                                                "full_labeled", config.SEEDS[0], dict(class_weight="balanced"), Xva, yva, Xte, yte, rows)
+    df_main = pd.DataFrame(rows)
+    log("\n" + df_main.to_string(index=False))
+
+    # 保存主模型包（含验证集 F2 阈值）
+    train.save_package(os.path.join(config.MODELS_DIR, "if_full_seed42.joblib"),
+                       model=m_if, scaler=scaler, kind="iforest", threshold=tau_if,
+                       config_dict=dict(zip(("n_estimators", "max_samples"), if_cfg)),
+                       train_scope="normals_only", seed=config.SEEDS[0], log_amount=True,
+                       val_metrics=dict(ap=evaluate.ap(yva, s_va_if)), ref_indices=None)
+    train.save_package(os.path.join(config.MODELS_DIR, "lof_20k_seed42.joblib"),
+                       model=m_lof, scaler=scaler, kind="lof", threshold=tau_lof,
+                       config_dict=dict(n_neighbors=lof_nn), train_scope="normals_20k",
+                       seed=config.SEEDS[0], log_amount=True,
+                       val_metrics=dict(ap=evaluate.ap(yva, s_va_lof)), ref_indices=ref_idx)
+    train.save_package(os.path.join(config.MODELS_DIR, "lr_seed42.joblib"),
+                       model=m_lr, scaler=scaler, kind="lr", threshold=tau_lr,
+                       config_dict=dict(class_weight="balanced"), train_scope="full_labeled",
+                       seed=config.SEEDS[0], log_amount=True,
+                       val_metrics=dict(ap=evaluate.ap(yva, s_va_lr)))
+    log("模型包已保存至 models/（含缩放器、特征清单、阈值与版本信息）")
+
+    # ---------------- 实验 2：训练方式消融 ----------------
+    log("实验 2 训练方式消融：正常样本 IF vs 混合样本 IF")
+    rows_ab = []
+    m_mix, t_mix = train.fit_with_timing(train.make_iforest(*if_cfg, config.SEEDS[0]), Xtr)
+    run_locked_model("IF-full(混合样本)", "iforest", m_mix, t_mix, "normal+fraud",
+                     config.SEEDS[0], dict(zip(("n_estimators", "max_samples"), if_cfg)), Xva, yva, Xte, yte, rows_ab)
+    df_ablation_train = pd.concat([df_main.iloc[[0]], pd.DataFrame(rows_ab)], ignore_index=True)
+    log("\n" + df_ablation_train[["model", "val_ap", "test_ap", "recall", "precision", "F2", "alerts"]].to_string(index=False))
+
+    # ---------------- 实验 3：金额变换消融 ----------------
+    log("实验 3 特征消融：Amount 原值 vs log1p")
+    Xtr_raw, scaler_raw = features.make_training_matrix(train_df, normal_mask, log_amount=False)
+    m_if_raw, t_raw = train.fit_with_timing(train.make_iforest(*if_cfg, config.SEEDS[0]), Xtr_raw[normal_mask])
+    rows_amt = []
+    run_locked_model("IF-full(正常样本)", "iforest", m_if_raw, t_raw, "normals_only",
+                     config.SEEDS[0], dict(zip(("n_estimators", "max_samples"), if_cfg), amount="raw"),
+                     features.transform(val_df, scaler_raw, False), yva,
+                     features.transform(test_df, scaler_raw, False), yte, rows_amt)
+    df_ablation_amt = pd.concat([df_main.iloc[[0]], pd.DataFrame(rows_amt)], ignore_index=True)
+    log("\n" + df_ablation_amt[["model", "config", "val_ap", "test_ap", "recall", "F2"]].to_string(index=False))
+
+    # ---------------- 实验 4：阈值分析 ----------------
+    log("实验 4 阈值分析（主模型 IF-full，验证集定阈值、测试集观察）")
+    taus = {"F2 最优": tau_if}
+    for q in (0.95, 0.98, 0.99, 0.995, 0.999):
+        taus[f"验证集 q{q}"] = float(np.quantile(s_va_if, q))
+    rows_th = [dict(rule=k, val_threshold=round(v, 6), **{k2: v2 for k2, v2 in
+                evaluate.metrics_at(yte, s_te_if, v).items() if k2 != "threshold"})
+               for k, v in taus.items()]
+    df_thresholds = pd.DataFrame(rows_th)
+    rate_rows = evaluate.alert_rate_curve(yte, s_te_if)
+    log("\n" + df_thresholds.to_string(index=False))
+
+    # ---------------- 实验 5：随机性分析 ----------------
+    log("实验 5 随机性分析（3 个预设种子，报均值与波动）")
+    rows_seed = []
+    for seed in config.SEEDS:
+        m1, t1 = train.fit_with_timing(train.make_iforest(*if_cfg, seed), Xn)
+        ap1 = evaluate.ap(yva, train.anomaly_score(m1, Xva))
+        m2, t2 = train.fit_with_timing(train.make_iforest(*if_cfg, seed), Xn_ref)
+        ap2 = evaluate.ap(yva, train.anomaly_score(m2, Xva))
+        ref_s = train.subsample_normal_indices(ytr, config.LOF_REF_SIZE, seed)
+        m3, t3 = train.fit_with_timing(train.make_lof(lof_nn), Xtr[ref_s])
+        ap3 = evaluate.ap(yva, train.anomaly_score(m3, Xva))
+        rows_seed.append(dict(seed=seed, if_full_val_ap=ap1, if_20k_val_ap=ap2, lof_20k_val_ap=ap3))
+    df_seeds = pd.DataFrame(rows_seed)
+    seed_summary = {c: dict(mean=float(df_seeds[c].mean()), std=float(df_seeds[c].std()))
+                    for c in df_seeds.columns if c != "seed"}
+    log("\n" + df_seeds.to_string(index=False))
+    log("均值±波动: " + json.dumps({k: f"{v['mean']:.4f}±{v['std']:.4f}" for k, v in seed_summary.items()}, ensure_ascii=False))
+
+    # ---------------- 一致性校验：逐条 vs 批量 ----------------
+    pkg = predict.load_model(os.path.join(config.MODELS_DIR, "if_full_seed42.joblib"))
+    sample = test_df.sample(200, random_state=0)
+    batch_scores = predict.score_dataframe(sample, pkg)["anomaly_score"].to_numpy()
+    single_scores = np.array([predict.score_single(r, pkg)["anomaly_score"] for _, r in sample.iterrows()])
+    max_diff = float(np.max(np.abs(batch_scores - single_scores)))
+    consistency = "PASS" if max_diff == 0.0 else f"FAIL (max_diff={max_diff})"
+    log(f"逐条与批量评分一致性: {consistency}")
+
+    # ---------------- 图表 ----------------
+    make_figures(yte, s_te_if, s_te_lof, s_te_lr, yva, s_va_if, df_thresholds, tau_if)
+
+    # ---------------- 落盘 ----------------
+    df_main.to_csv(os.path.join(config.RESULTS_DIR, "algo_comparison.csv"), index=False)
+    df_ablation_train.to_csv(os.path.join(config.RESULTS_DIR, "train_mode_ablation.csv"), index=False)
+    df_ablation_amt.to_csv(os.path.join(config.RESULTS_DIR, "amount_ablation.csv"), index=False)
+    df_thresholds.to_csv(os.path.join(config.RESULTS_DIR, "threshold_analysis.csv"), index=False)
+    pd.DataFrame(rate_rows).to_csv(os.path.join(config.RESULTS_DIR, "alert_rate_curve.csv"), index=False)
+    df_seeds.to_csv(os.path.join(config.RESULTS_DIR, "seed_stability.csv"), index=False)
+    write_summary(d, df_main, df_ablation_train, df_ablation_amt, df_thresholds,
+                  df_seeds, seed_summary, consistency, if_cfg, lof_nn)
+    log(f"全部结果、图表与 summary 已写入 {config.OUTPUTS_DIR}")
+
+
+def make_figures(yte, s_if, s_lof, s_lr, yva, s_va_if, df_th, tau_if):
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    for name, s in (("IF-full", s_if), ("LOF-20k", s_lof), ("LR 参照", s_lr)):
+        r, p = evaluate.pr_curve_points(yte, s)
+        ax.plot(r, p, label=f"{name} (AP={evaluate.ap(yte, s):.3f})")
+    ax.set_xlabel("Recall"); ax.set_ylabel("Precision"); ax.set_title("测试集 PR 曲线")
+    ax.legend(); fig.tight_layout()
+    fig.savefig(os.path.join(config.FIGURES_DIR, "pr_curves.png"), dpi=150); plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    for cls, label in ((0, "正常"), (1, "欺诈")):
+        ax.hist(s_if[yte == cls], bins=80, alpha=0.6, label=label, density=True)
+    ax.axvline(tau_if, color="red", ls="--", label=f"验证集 F2 阈值")
+    ax.set_xlabel("异常分数"); ax.set_ylabel("密度"); ax.set_title("测试集分数分布（IF-full）")
+    ax.legend(); fig.tight_layout()
+    fig.savefig(os.path.join(config.FIGURES_DIR, "score_dist.png"), dpi=150); plt.close(fig)
+
+    m = evaluate.metrics_at(yte, s_if, tau_if)
+    fig, ax = plt.subplots(figsize=(4, 3.6))
+    cm = np.array([[m["TN"], m["FP"]], [m["FN"], m["TP"]]])
+    ax.imshow(cm, cmap="Blues")
+    for i in range(2):
+        for j in range(2):
+            ax.text(j, i, str(cm[i, j]), ha="center", va="center",
+                    color="white" if cm[i, j] > cm.max() / 2 else "black")
+    ax.set_xticks([0, 1], ["预测正常", "预测可疑"]); ax.set_yticks([0, 1], ["实际正常", "实际欺诈"])
+    ax.set_title(f"混淆矩阵（IF-full，τ={tau_if:.3f}）")
+    fig.tight_layout(); fig.savefig(os.path.join(config.FIGURES_DIR, "confusion.png"), dpi=150); plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    ax.plot(df_th["alerts"], df_th["recall"], marker="o", label="召回率")
+    ax.plot(df_th["alerts"], df_th["precision"], marker="s", label="精确率")
+    ax.set_xlabel("测试集告警数"); ax.set_ylabel("指标"); ax.set_title("阈值→告警量→召回/精确率")
+    ax.legend(); fig.tight_layout()
+    fig.savefig(os.path.join(config.FIGURES_DIR, "threshold_alerts.png"), dpi=150); plt.close(fig)
+
+
+def write_summary(d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summary, consistency, if_cfg, lof_nn):
+    lines = [
+        "# 实验汇总（真实运行输出）", "",
+        f"- 数据: SHA-256 `{d['sha256'][:16]}...`，原始 {d['raw_n']} 条 → 去重后 {d['dedup']['n_after']} 条（移除 {d['dedup']['removed']}）",
+        f"- 划分: " + "; ".join(f"{k} {v['n']}条/欺诈{v['fraud']}" for k, v in d["report"].items()),
+        f"- 锁定配置: IF {if_cfg}（验证集 AP 选择）; LOF n_neighbors={lof_nn}; 种子 {config.SEEDS}",
+        f"- 环境: {config.HARDWARE_NOTE}", "",
+        "## 实验 1 算法比较（测试集，验证集 F2 阈值）", df_main.to_markdown(index=False), "",
+        "## 实验 2 训练方式消融", df_tr[["model", "val_ap", "test_ap", "recall", "precision", "F2", "alerts"]].to_markdown(index=False), "",
+        "## 实验 3 金额变换消融", df_amt[["model", "config", "val_ap", "test_ap", "recall", "F2"]].to_markdown(index=False), "",
+        "## 实验 4 阈值分析", df_th.to_markdown(index=False), "",
+        "## 实验 5 随机性（验证集 AP，均值±波动）",
+        json.dumps({k: f"{v['mean']:.4f}±{v['std']:.4f}" for k, v in seed_summary.items()}, ensure_ascii=False, indent=2), "",
+        f"- 逐条 vs 批量评分一致性: {consistency}",
+        "",
+        "说明: 主实验 IF/LOF 仅用训练集正常样本拟合（半监督设定）；LR 为使用全部标签的监督参照，"
+        "两者信息条件不同。AP=average_precision_score；trapz PR-AUC 为梯形积分，单独列示。",
+    ]
+    with open(os.path.join(config.OUTPUTS_DIR, "summary.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()
