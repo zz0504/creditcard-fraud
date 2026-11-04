@@ -37,6 +37,179 @@ import predict
 
 st.set_page_config(page_title="信用卡欺诈异常检测系统", page_icon="🛡", layout="wide")
 
+# ---------------- 主题：深空监控指挥舱（FUI/HUD） ----------------
+TECH_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&family=Rajdhani:wght@500;600;700&display=swap');
+
+:root {
+  --hud-bg: #070b16;
+  --hud-panel: rgba(16, 26, 51, .82);
+  --hud-line: rgba(56, 189, 248, .22);
+  --cyan: #00e5ff;
+  --cyan-soft: #67e8f9;
+  --violet: #8b5cf6;
+  --amber: #fbbf24;
+  --ink: #dbe7ff;
+  --ink-dim: #8fa8cf;
+  --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --disp: "Orbitron", "PingFang SC", sans-serif;
+}
+
+/* 底层氛围：深空渐变 + 扫描网格 */
+.stApp {
+  background:
+    radial-gradient(1100px 520px at 85% -8%, rgba(0, 229, 255, .09), transparent 60%),
+    radial-gradient(900px 520px at -8% 108%, rgba(139, 92, 246, .11), transparent 55%),
+    var(--hud-bg);
+  color: var(--ink);
+}
+.stApp::before {
+  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background-image:
+    linear-gradient(rgba(56, 189, 248, .04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, .04) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+.main .block-container { z-index: 1; padding-top: 2.2rem; }
+[data-testid="stHeader"] { background: transparent; }
+
+/* 顶部流动扫描光带 */
+.hud-topbar {
+  position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 999;
+  background: linear-gradient(90deg, transparent, var(--cyan), var(--violet), transparent);
+  background-size: 200% 100%;
+  animation: hud-scan 6s linear infinite;
+  box-shadow: 0 0 14px rgba(0, 229, 255, .55);
+}
+@keyframes hud-scan { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+/* 标题 */
+h1 {
+  font-family: var(--disp);
+  background: linear-gradient(92deg, #67e8f9 10%, #818cf8 55%, #c084fc 95%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  letter-spacing: 1.5px; margin-bottom: .4rem;
+}
+h2, h3 { color: #9fb6e8; letter-spacing: .5px; }
+hr { border-color: var(--hud-line); }
+
+/* 侧栏：暗舱 + 右缘霓虹 */
+[data-testid="stSidebar"] {
+  background: linear-gradient(180deg, #0a1226 0%, #080d1c 100%);
+  border-right: 1px solid rgba(0, 229, 255, .22);
+  box-shadow: 1px 0 28px rgba(0, 229, 255, .06);
+}
+[data-testid="stSidebar"] * { color: #c9d7f2; }
+[data-testid="stSidebar"] label:hover { color: var(--cyan-soft); }
+
+/* 指标卡：HUD 角标面板 */
+[data-testid="stMetric"] {
+  position: relative; overflow: hidden;
+  background: linear-gradient(180deg, rgba(18, 30, 58, .88), rgba(10, 16, 33, .88));
+  border: 1px solid var(--hud-line); border-radius: 4px;
+  padding: 16px 18px 14px;
+  transition: box-shadow .25s ease, border-color .25s ease;
+}
+[data-testid="stMetric"]:hover {
+  border-color: rgba(0, 229, 255, .55);
+  box-shadow: 0 0 22px rgba(0, 229, 255, .18), inset 0 0 30px rgba(0, 229, 255, .04);
+}
+[data-testid="stMetric"]::before {
+  content: ""; position: absolute; top: 0; left: 0; width: 14px; height: 14px;
+  border-top: 2px solid var(--cyan); border-left: 2px solid var(--cyan); opacity: .8;
+}
+[data-testid="stMetric"]::after {
+  content: ""; position: absolute; bottom: 0; right: 0; width: 14px; height: 14px;
+  border-bottom: 2px solid var(--violet); border-right: 2px solid var(--violet); opacity: .8;
+}
+[data-testid="stMetricLabel"] {
+  color: var(--ink-dim); text-transform: uppercase; letter-spacing: 2px; font-size: .72rem;
+}
+[data-testid="stMetricValue"] {
+  font-family: var(--mono); color: var(--cyan-soft);
+  text-shadow: 0 0 16px rgba(0, 229, 255, .4); letter-spacing: .5px;
+}
+
+/* 按钮：能量注入 */
+.stButton > button {
+  background: linear-gradient(135deg, rgba(0, 229, 255, .13), rgba(139, 92, 246, .15));
+  color: #9fe8ff; border: 1px solid rgba(0, 229, 255, .45); border-radius: 8px;
+  font-weight: 600; letter-spacing: 1px; transition: all .22s ease;
+}
+.stButton > button:hover {
+  border-color: var(--cyan); color: #d6f6ff;
+  box-shadow: 0 0 18px rgba(0, 229, 255, .35); transform: translateY(-1px);
+}
+.stButton > button:disabled { opacity: .4; box-shadow: none; }
+
+/* 上传区：虚空闸门 */
+[data-testid="stFileUploaderDropzone"] {
+  background: rgba(11, 18, 36, .6);
+  border: 1.5px dashed rgba(56, 189, 248, .4); border-radius: 10px;
+  transition: all .25s ease;
+}
+[data-testid="stFileUploaderDropzone"]:hover {
+  border-color: var(--cyan); box-shadow: 0 0 16px rgba(0, 229, 255, .22);
+}
+
+/* Tabs（含新版 Streamlit 无 data-baseweb 属性的回退） */
+[data-baseweb="tab-list"], [role="tablist"] { border-bottom: 1px solid var(--hud-line); gap: 4px; }
+[data-baseweb="tab"], [role="tab"] {
+  color: #9fb6e8 !important; border-radius: 8px 8px 0 0; padding: 6px 18px;
+}
+[data-baseweb="tab"][aria-selected="true"], [role="tab"][aria-selected="true"] {
+  color: var(--cyan) !important;
+}
+[data-baseweb="tab-highlight"], [data-testid="stTabHighlight"] {
+  background: var(--cyan) !important; height: 2px;
+  box-shadow: 0 0 10px rgba(0, 229, 255, .8);
+}
+
+/* 滑块（阈值控制，role 选择器兼容新版） */
+[data-baseweb="slider"] [role="slider"], [data-testid="stSlider"] [role="slider"] {
+  background: var(--cyan); border-color: #0a0f1e;
+  box-shadow: 0 0 12px rgba(0, 229, 255, .7);
+}
+
+/* 侧栏导航 hover（新版 radio 结构） */
+label[data-testid="stRadioOption"]:hover { color: var(--cyan-soft); }
+
+/* 数据表 / 提示 / 代码 */
+[data-testid="stDataFrame"] {
+  border: 1px solid var(--hud-line); border-radius: 10px; overflow: hidden;
+}
+[data-testid="stTable"] {
+  background: rgba(13, 21, 42, .72); border: 1px solid var(--hud-line); border-radius: 10px;
+}
+[data-testid="stAlert"] {
+  background: rgba(13, 21, 42, .82); border: 1px solid rgba(0, 229, 255, .3);
+  border-radius: 8px; backdrop-filter: blur(4px);
+}
+[data-testid="stCodeBlock"] pre {
+  background: #0a1122 !important; border: 1px solid var(--hud-line); border-radius: 8px;
+}
+[data-testid="stCaption"], .stCaption { color: #7d93bd; }
+.stMarkdown table { color: var(--ink); }
+
+/* 滚动条 */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: #0a0f1e; }
+::-webkit-scrollbar-thumb { background: #1c2a4a; border-radius: 6px; }
+::-webkit-scrollbar-thumb:hover { background: #28407a; }
+</style>
+"""
+st.markdown(TECH_CSS + '<div class="hud-topbar"></div>', unsafe_allow_html=True)
+
+# 图表配套暗色主题
+plt.rcParams.update({
+    "figure.facecolor": "#0d1526", "axes.facecolor": "#0d1526",
+    "axes.edgecolor": "#27406e", "axes.labelcolor": "#cfe3ff",
+    "text.color": "#cfe3ff", "xtick.color": "#8fa8cf", "ytick.color": "#8fa8cf",
+    "grid.color": "#1a2a4d", "font.sans-serif": ["PingFang SC", "Heiti TC", "Arial Unicode MS"],
+    "axes.unicode_minus": False,
+})
+
 
 # ---------------- SQLite ----------------
 
@@ -282,10 +455,15 @@ elif page == "结果分析":
         if st.session_state.pkg is not None:
             st.caption(f"模型默认阈值 {st.session_state.pkg['threshold']:.4f}｜本页演示阈值 {tau:.4f}")
         fig, ax = plt.subplots(figsize=(6, 3.6))
-        ax.hist(res["anomaly_score"], bins=60)
-        ax.axvline(tau, color="red", ls="--", label=f"阈值={tau:.4f}")
+        ax.hist(res["anomaly_score"], bins=60, color="#38bdf8",
+                edgecolor="#0d1526", linewidth=.4, label="全部交易")
+        if "Class" in res.columns:
+            ax.hist(res.loc[res["Class"] == 1, "anomaly_score"], bins=60,
+                    color="#f472b6", edgecolor="#0d1526", linewidth=.4, label="欺诈")
+        ax.axvline(tau, color="#fbbf24", ls="--", lw=1.6, label=f"阈值={tau:.4f}")
         ax.set_xlabel("异常分数"); ax.set_ylabel("笔数"); ax.set_title("分数分布")
-        ax.legend()
+        ax.grid(True, alpha=.35, lw=.5)
+        ax.legend(frameon=False)
         st.pyplot(fig)
         plt.close(fig)
 
