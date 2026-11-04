@@ -7,7 +7,15 @@
   3 特征消融   Amount 原值 vs log1p（其余一致）
   4 阈值分析   固定主模型的多个验证集阈值 → 测试集告警/召回/误报变化
   5 随机性分析 IF 与参考集抽样 3 个预设种子（42/52/62）报均值与波动
+  6 PCA 基线   重构误差异常评分，n_components ∈ {8,16,24} 验证集 AP 选型；
+               另做「29 特征 vs 仅 V1–V28」特征消融（优化方案 §四.2）
 另含：逐条与批量评分一致性校验、图表输出、模型包保存、summary.md。
+
+v1.1（优化方案 §三.2 / §六）：
+- 每次 run 生成唯一 run_id 与独立目录 outputs/runs/<run_id>/（results/figures/manifest.json），
+  旧结果目录 outputs/results 不覆盖；
+- manifest 记录数据/源码 SHA-256、依赖版本、协议、种子、阈值、模型摘要、阶段耗时；
+- 覆盖 models/ 前先归档旧模型包到 models/archive/<run_id>/（保留旧版本）。
 
 运行：python experiments.py
 """
@@ -21,11 +29,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import RobustScaler
 
 import config
 import data
 import evaluate
 import features
+import manifest as manifest_mod
 import predict
 import train
 
@@ -40,8 +51,8 @@ def log(msg):
 
 
 def run_locked_model(name, kind, model, fit_sec, scope, seed, cfg, Xva, yva, Xte, yte, rows):
-    """对锁定配置：验证集取 F2 阈值，测试集一次性评价，返回分数与阈值。"""
-    s_va, _ = train.score_with_timing(model, Xva, kind)
+    """对锁定配置：验证集取 F2 阈值（v1.1 同分组规则），测试集一次性评价。"""
+    s_va, t_va = train.score_with_timing(model, Xva, kind)
     s_te, t_te = train.score_with_timing(model, Xte, kind)
     tau = evaluate.f2_threshold(yva, s_va)
     m = evaluate.metrics_at(yte, s_te, tau)
@@ -49,18 +60,56 @@ def run_locked_model(name, kind, model, fit_sec, scope, seed, cfg, Xva, yva, Xte
                      threshold=round(tau, 6), val_ap=evaluate.ap(yva, s_va),
                      test_ap=evaluate.ap(yte, s_te),
                      test_trapz_pr_auc=evaluate.trapz_pr_auc(yte, s_te),
-                     fit_sec=round(fit_sec, 2), predict_sec_test=round(t_te, 2),
+                     fit_sec=round(fit_sec, 2), predict_sec_val=round(t_va, 2),
+                     predict_sec_test=round(t_te, 2),
                      **{k: m[k] for k in METRIC_KEYS}))
     return s_va, s_te, tau
 
 
+def run_pca_baseline(Xn_fit, Xva, Xte, yva, yte, n_components, seed, label=None):
+    """PCA 重构误差异常评分基线（优化方案 §四.2）：训练正常样本拟合。"""
+    pca = PCA(n_components=n_components, random_state=seed)
+    t0 = time.perf_counter()
+    pca.fit(Xn_fit)
+    fit_sec = time.perf_counter() - t0
+    t0 = time.perf_counter()
+
+    def recon(X):
+        return np.linalg.norm(X - pca.inverse_transform(pca.transform(X)), axis=1)
+
+    s_va, s_te = recon(Xva), recon(Xte)
+    score_sec = time.perf_counter() - t0
+    tau = evaluate.f2_threshold(yva, s_va)
+    m = evaluate.metrics_at(yte, s_te, tau)
+    row = dict(model=label or f"PCA(n={n_components})", train_scope="pca_recon_normals",
+               config=f"n_components={n_components}", seed=seed,
+               threshold=round(tau, 6), val_ap=evaluate.ap(yva, s_va),
+               test_ap=evaluate.ap(yte, s_te),
+               test_trapz_pr_auc=evaluate.trapz_pr_auc(yte, s_te),
+               fit_sec=round(fit_sec, 2), predict_sec_val=0.0,
+               predict_sec_test=round(score_sec, 2),
+               **{k: m[k] for k in METRIC_KEYS})
+    return row, s_va, s_te, tau
+
+
 def main():
-    for d in (config.MODELS_DIR, config.RESULTS_DIR, config.FIGURES_DIR):
+    for d in (config.MODELS_DIR, config.RUNS_DIR):
         os.makedirs(d, exist_ok=True)
     log(f"硬件与环境: {config.HARDWARE_NOTE}")
 
+    # ---------------- 唯一 run 目录（旧结果不覆盖） ----------------
+    run_id = manifest_mod.new_run_id()
+    run_dir = os.path.join(config.RUNS_DIR, run_id)
+    res_dir = os.path.join(run_dir, "results")
+    fig_dir = os.path.join(run_dir, "figures")
+    os.makedirs(res_dir, exist_ok=True)
+    os.makedirs(fig_dir, exist_ok=True)
+    log(f"run_id: {run_id} → {run_dir}")
+
     # ---------------- 数据 ----------------
+    t0 = time.perf_counter()
     d = data.load_and_prepare(config.DATA_PATH, log=log)
+    t_data = time.perf_counter() - t0
     train_df, val_df, test_df = d["splits"]["train"], d["splits"]["val"], d["splits"]["test"]
     ytr, yva, yte = (p["Class"].to_numpy() for p in (train_df, val_df, test_df))
     normal_mask = ytr == 0
@@ -73,14 +122,24 @@ def main():
     Xte = features.transform(test_df, scaler, True)
 
     # ---------------- 验证集选型（锁定配置） ----------------
+    t0 = time.perf_counter()
     log("IF 配置选择（验证集 AP）")
     if_cfg, _ = train.select_if_config(Xn, Xva, yva, config.SEEDS[0], log=log)
     ref_idx = train.subsample_normal_indices(ytr, config.LOF_REF_SIZE, config.SEEDS[0])
     Xn_ref = Xtr[ref_idx]
     log(f"参考子样本: 训练正常样本中固定抽取 {len(ref_idx)} 条（seed={config.SEEDS[0]}，索引随模型包保存）")
     lof_nn, _ = train.select_lof_neighbors(Xn_ref, Xva, yva, log=log)
+    t_select = time.perf_counter() - t0
 
-    # ---------------- 实验 1：算法比较（锁定后测试集一次性评价） ----------------
+    # ---------------- manifest ----------------
+    mf = manifest_mod.generate(config.DATA_PATH, splits_report=d["report"],
+                               if_cfg=if_cfg, lof_nn=lof_nn, seeds=config.SEEDS)
+    mf["run_id"] = run_id
+    mf["run_dir"] = run_dir
+    mf["timing"] = {"data_load_sec": round(t_data, 2), "config_select_sec": round(t_select, 2)}
+    manifest_mod.save(mf, os.path.join(run_dir, "manifest.json"))
+
+    # ---------------- 实验 1：算法比较 ----------------
     log("实验 1 算法比较")
     rows = []
     m_if, t_if = train.fit_with_timing(train.make_iforest(*if_cfg, config.SEEDS[0]), Xn)
@@ -97,7 +156,16 @@ def main():
     df_main = pd.DataFrame(rows)
     log("\n" + df_main.to_string(index=False))
 
-    # 保存主模型包（含验证集 F2 阈值）
+    # ---------------- 模型包：先归档旧版，再保存新版 ----------------
+    pkg_names = ("if_full_seed42.joblib", "lof_20k_seed42.joblib", "lr_seed42.joblib")
+    old = [f for f in pkg_names if os.path.exists(os.path.join(config.MODELS_DIR, f))]
+    if old:
+        archive_dir = os.path.join(config.MODELS_DIR, "archive", run_id)
+        os.makedirs(archive_dir, exist_ok=True)
+        for f_ in old:
+            os.replace(os.path.join(config.MODELS_DIR, f_), os.path.join(archive_dir, f_))
+        log(f"旧模型包已归档 → {archive_dir}")
+
     train.save_package(os.path.join(config.MODELS_DIR, "if_full_seed42.joblib"),
                        model=m_if, scaler=scaler, kind="iforest", threshold=tau_if,
                        config_dict=dict(zip(("n_estimators", "max_samples"), if_cfg)),
@@ -113,7 +181,10 @@ def main():
                        config_dict=dict(class_weight="balanced"), train_scope="full_labeled",
                        seed=config.SEEDS[0], log_amount=True,
                        val_metrics=dict(ap=evaluate.ap(yva, s_va_lr)))
-    log("模型包已保存至 models/（含缩放器、特征清单、阈值与版本信息）")
+    mf["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
+                    for f in pkg_names}
+    mf["thresholds"] = {"IF-full": tau_if, "LOF-20k": tau_lof, "LR": tau_lr}
+    log("模型包已保存至 models/（含缩放器、特征清单、阈值与版本信息；旧版已归档）")
 
     # ---------------- 实验 2：训练方式消融 ----------------
     log("实验 2 训练方式消融：正常样本 IF vs 混合样本 IF")
@@ -124,8 +195,8 @@ def main():
     df_ablation_train = pd.concat([df_main.iloc[[0]], pd.DataFrame(rows_ab)], ignore_index=True)
     log("\n" + df_ablation_train[["model", "val_ap", "test_ap", "recall", "precision", "F2", "alerts"]].to_string(index=False))
 
-    # ---------------- 实验 3：金额变换消融 ----------------
-    log("实验 3 特征消融：Amount 原值 vs log1p")
+    # ---------------- 实验 3：金额变换消融（预处理消融，与实验 6 特征消融分开记录） ----------------
+    log("实验 3 预处理消融：Amount 原值 vs log1p")
     Xtr_raw, scaler_raw = features.make_training_matrix(train_df, normal_mask, log_amount=False)
     m_if_raw, t_raw = train.fit_with_timing(train.make_iforest(*if_cfg, config.SEEDS[0]), Xtr_raw[normal_mask])
     rows_amt = []
@@ -145,11 +216,13 @@ def main():
                 evaluate.metrics_at(yte, s_te_if, v).items() if k2 != "threshold"})
                for k, v in taus.items()]
     df_thresholds = pd.DataFrame(rows_th)
-    rate_rows = evaluate.alert_rate_curve(yte, s_te_if)
+    rate_rows = evaluate.alert_rate_curve(yte, s_te_if)  # v1.1：含实际告警数
     log("\n" + df_thresholds.to_string(index=False))
+    log("告警预算曲线（目标 vs 实际）:\n" + pd.DataFrame(rate_rows).to_string(index=False))
 
     # ---------------- 实验 5：随机性分析 ----------------
     log("实验 5 随机性分析（3 个预设种子，报均值与波动）")
+    log("口径说明: if_full/if_20k 为固定参考子样本、仅变森林种子；lof_20k 为变参考子样本种子（波动来源不同，不混同解释）")
     rows_seed = []
     for seed in config.SEEDS:
         m1, t1 = train.fit_with_timing(train.make_iforest(*if_cfg, seed), Xn)
@@ -166,6 +239,35 @@ def main():
     log("\n" + df_seeds.to_string(index=False))
     log("均值±波动: " + json.dumps({k: f"{v['mean']:.4f}±{v['std']:.4f}" for k, v in seed_summary.items()}, ensure_ascii=False))
 
+    # ---------------- 实验 6：PCA 基线 + 特征消融（v1.1 新增） ----------------
+    log("实验 6 PCA 基线：重构误差异常评分，n_components ∈ {8,16,24}，验证集 AP 选型")
+    pca_rows = []
+    for nc in (8, 16, 24):
+        row_pca, _, _, _ = run_pca_baseline(Xn, Xva, Xte, yva, yte, nc, config.SEEDS[0])
+        pca_rows.append(row_pca)
+        log(f"  PCA(n={nc}): 验证集 AP={row_pca['val_ap']:.4f}, 测试集 AP={row_pca['test_ap']:.4f}")
+    best = max(pca_rows, key=lambda r: r["val_ap"])
+    best_nc = int(best["config"].split("=")[1])
+    log(f"  → 选定 n_components={best_nc}（验证集 AP={best['val_ap']:.4f}）")
+    df_pca = pd.DataFrame(pca_rows)
+
+    # 特征消融：29 特征 vs 仅 V1–V28（同一 n_components、同一缩放协议）
+    log("实验 6b 特征消融：PCA 29 特征 vs 仅 V1–V28")
+    Xv_all = train_df[data.V_COLS].to_numpy(dtype=float)
+    scaler_v = RobustScaler().fit(Xv_all[normal_mask])  # 仅训练正常样本 fit
+    Xv_n = scaler_v.transform(Xv_all[normal_mask])
+    Xv_va = scaler_v.transform(val_df[data.V_COLS].to_numpy(dtype=float))
+    Xv_te = scaler_v.transform(test_df[data.V_COLS].to_numpy(dtype=float))
+    row_v, _, _, _ = run_pca_baseline(Xv_n, Xv_va, Xv_te, yva, yte, best_nc, config.SEEDS[0],
+                                      label=f"PCA(n={best_nc}, 仅V1-V28)")
+    best_29 = dict(best)
+    best_29["model"] = f"PCA(n={best_nc}, 29特征)"
+    df_pca_v = pd.DataFrame([best_29, row_v])
+    log("\n" + df_pca_v.to_string(index=False))
+    mf["pca"] = {"grid": df_pca.to_dict(orient="records"),
+                 "feature_ablation": df_pca_v.to_dict(orient="records"),
+                 "selected_n_components": best_nc}
+
     # ---------------- 一致性校验：逐条 vs 批量 ----------------
     pkg = predict.load_model(os.path.join(config.MODELS_DIR, "if_full_seed42.joblib"))
     sample = test_df.sample(200, random_state=0)
@@ -176,36 +278,45 @@ def main():
     log(f"逐条与批量评分一致性: {consistency}")
 
     # ---------------- 图表 ----------------
-    make_figures(yte, s_te_if, s_te_lof, s_te_lr, yva, s_va_if, df_thresholds, tau_if)
+    make_figures(fig_dir, yte, s_te_if, s_te_lof, s_te_lr, tau_if, df_thresholds)
 
-    # ---------------- 落盘 ----------------
-    df_main.to_csv(os.path.join(config.RESULTS_DIR, "algo_comparison.csv"), index=False)
-    df_ablation_train.to_csv(os.path.join(config.RESULTS_DIR, "train_mode_ablation.csv"), index=False)
-    df_ablation_amt.to_csv(os.path.join(config.RESULTS_DIR, "amount_ablation.csv"), index=False)
-    df_thresholds.to_csv(os.path.join(config.RESULTS_DIR, "threshold_analysis.csv"), index=False)
-    pd.DataFrame(rate_rows).to_csv(os.path.join(config.RESULTS_DIR, "alert_rate_curve.csv"), index=False)
-    df_seeds.to_csv(os.path.join(config.RESULTS_DIR, "seed_stability.csv"), index=False)
-    write_summary(d, df_main, df_ablation_train, df_ablation_amt, df_thresholds,
-                  df_seeds, seed_summary, consistency, if_cfg, lof_nn)
-    log(f"全部结果、图表与 summary 已写入 {config.OUTPUTS_DIR}")
+    # ---------------- 落盘（全部写入本次 run 目录） ----------------
+    df_main.to_csv(os.path.join(res_dir, "algo_comparison.csv"), index=False)
+    df_ablation_train.to_csv(os.path.join(res_dir, "train_mode_ablation.csv"), index=False)
+    df_ablation_amt.to_csv(os.path.join(res_dir, "amount_ablation.csv"), index=False)
+    df_thresholds.to_csv(os.path.join(res_dir, "threshold_analysis.csv"), index=False)
+    pd.DataFrame(rate_rows).to_csv(os.path.join(res_dir, "alert_rate_curve.csv"), index=False)
+    df_seeds.to_csv(os.path.join(res_dir, "seed_stability.csv"), index=False)
+    df_pca.to_csv(os.path.join(res_dir, "pca_baseline.csv"), index=False)
+    df_pca_v.to_csv(os.path.join(res_dir, "pca_feature_ablation.csv"), index=False)
+
+    mf["timing"]["total_sec"] = round(time.perf_counter(), 2)
+    mf["algo_comparison"] = df_main[["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
+    mf["consistency"] = consistency
+    manifest_mod.save(mf, os.path.join(run_dir, "manifest.json"))
+
+    write_summary(run_dir, d, df_main, df_ablation_train, df_ablation_amt, df_thresholds,
+                  df_seeds, seed_summary, consistency, if_cfg, lof_nn, run_id,
+                  df_pca, df_pca_v, best_nc)
+    log(f"全部结果、图表、manifest 与 summary 已写入 {run_dir}")
 
 
-def make_figures(yte, s_if, s_lof, s_lr, yva, s_va_if, df_th, tau_if):
+def make_figures(fig_dir, yte, s_if, s_lof, s_lr, tau_if, df_th):
     fig, ax = plt.subplots(figsize=(6, 4.2))
     for name, s in (("IF-full", s_if), ("LOF-20k", s_lof), ("LR 参照", s_lr)):
         r, p = evaluate.pr_curve_points(yte, s)
         ax.plot(r, p, label=f"{name} (AP={evaluate.ap(yte, s):.3f})")
     ax.set_xlabel("Recall"); ax.set_ylabel("Precision"); ax.set_title("测试集 PR 曲线")
     ax.legend(); fig.tight_layout()
-    fig.savefig(os.path.join(config.FIGURES_DIR, "pr_curves.png"), dpi=150); plt.close(fig)
+    fig.savefig(os.path.join(fig_dir, "pr_curves.png"), dpi=150); plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(6, 4.2))
     for cls, label in ((0, "正常"), (1, "欺诈")):
         ax.hist(s_if[yte == cls], bins=80, alpha=0.6, label=label, density=True)
-    ax.axvline(tau_if, color="red", ls="--", label=f"验证集 F2 阈值")
+    ax.axvline(tau_if, color="red", ls="--", label="验证集 F2 阈值")
     ax.set_xlabel("异常分数"); ax.set_ylabel("密度"); ax.set_title("测试集分数分布（IF-full）")
     ax.legend(); fig.tight_layout()
-    fig.savefig(os.path.join(config.FIGURES_DIR, "score_dist.png"), dpi=150); plt.close(fig)
+    fig.savefig(os.path.join(fig_dir, "score_dist.png"), dpi=150); plt.close(fig)
 
     m = evaluate.metrics_at(yte, s_if, tau_if)
     fig, ax = plt.subplots(figsize=(4, 3.6))
@@ -217,35 +328,45 @@ def make_figures(yte, s_if, s_lof, s_lr, yva, s_va_if, df_th, tau_if):
                     color="white" if cm[i, j] > cm.max() / 2 else "black")
     ax.set_xticks([0, 1], ["预测正常", "预测可疑"]); ax.set_yticks([0, 1], ["实际正常", "实际欺诈"])
     ax.set_title(f"混淆矩阵（IF-full，τ={tau_if:.3f}）")
-    fig.tight_layout(); fig.savefig(os.path.join(config.FIGURES_DIR, "confusion.png"), dpi=150); plt.close(fig)
+    fig.tight_layout(); fig.savefig(os.path.join(fig_dir, "confusion.png"), dpi=150); plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(6, 4.2))
     ax.plot(df_th["alerts"], df_th["recall"], marker="o", label="召回率")
     ax.plot(df_th["alerts"], df_th["precision"], marker="s", label="精确率")
     ax.set_xlabel("测试集告警数"); ax.set_ylabel("指标"); ax.set_title("阈值→告警量→召回/精确率")
     ax.legend(); fig.tight_layout()
-    fig.savefig(os.path.join(config.FIGURES_DIR, "threshold_alerts.png"), dpi=150); plt.close(fig)
+    fig.savefig(os.path.join(fig_dir, "threshold_alerts.png"), dpi=150); plt.close(fig)
 
 
-def write_summary(d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summary, consistency, if_cfg, lof_nn):
+def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summary,
+                  consistency, if_cfg, lof_nn, run_id, df_pca, df_pca_v, best_nc):
     lines = [
-        "# 实验汇总（真实运行输出）", "",
+        "# 实验汇总（真实运行输出，v1.1）", "",
+        f"- run_id: `{run_id}`（完整 manifest 见 manifest.json）",
         f"- 数据: SHA-256 `{d['sha256'][:16]}...`，原始 {d['raw_n']} 条 → 去重后 {d['dedup']['n_after']} 条（移除 {d['dedup']['removed']}）",
         f"- 划分: " + "; ".join(f"{k} {v['n']}条/欺诈{v['fraud']}" for k, v in d["report"].items()),
         f"- 锁定配置: IF {if_cfg}（验证集 AP 选择）; LOF n_neighbors={lof_nn}; 种子 {config.SEEDS}",
+        f"- 阈值规则: v1.1 同分组修复（唯一分数值枚举；F2 最大 → FP 最少 → 阈值最高）",
         f"- 环境: {config.HARDWARE_NOTE}", "",
         "## 实验 1 算法比较（测试集，验证集 F2 阈值）", df_main.to_markdown(index=False), "",
-        "## 实验 2 训练方式消融", df_tr[["model", "val_ap", "test_ap", "recall", "precision", "F2", "alerts"]].to_markdown(index=False), "",
-        "## 实验 3 金额变换消融", df_amt[["model", "config", "val_ap", "test_ap", "recall", "F2"]].to_markdown(index=False), "",
+        "## 实验 2 训练方式消融",
+        df_tr[["model", "val_ap", "test_ap", "recall", "precision", "F2", "alerts"]].to_markdown(index=False), "",
+        "## 实验 3 金额变换消融（预处理消融）",
+        df_amt[["model", "config", "val_ap", "test_ap", "recall", "F2"]].to_markdown(index=False), "",
         "## 实验 4 阈值分析", df_th.to_markdown(index=False), "",
-        "## 实验 5 随机性（验证集 AP，均值±波动）",
+        "## 实验 5 随机性（验证集 AP，均值±波动；if_* 为固定参考集变森林种子，lof 为变参考子样本）",
         json.dumps({k: f"{v['mean']:.4f}±{v['std']:.4f}" for k, v in seed_summary.items()}, ensure_ascii=False, indent=2), "",
-        f"- 逐条 vs 批量评分一致性: {consistency}",
-        "",
+        f"## 实验 6 PCA 基线（n_components ∈ {{8,16,24}}，验证集 AP 选出 n={best_nc}）",
+        df_pca.to_markdown(index=False), "",
+        "## 实验 6b PCA 特征消融（29 特征 vs 仅 V1–V28）",
+        df_pca_v.to_markdown(index=False), "",
+        f"- 逐条 vs 批量评分一致性: {consistency}", "",
         "说明: 主实验 IF/LOF 仅用训练集正常样本拟合（半监督设定）；LR 为使用全部标签的监督参照，"
         "两者信息条件不同。AP=average_precision_score；trapz PR-AUC 为梯形积分，单独列示。",
+        "alert_rate_curve 为限额筛选视角（报告实际告警数，同分可超额），非单笔阈值判定。",
+        "测试集欺诈仅 74 条，一条检出差异≈1.35 个百分点，小幅差异解释需注明样本限制。",
     ]
-    with open(os.path.join(config.OUTPUTS_DIR, "summary.md"), "w", encoding="utf-8") as f:
+    with open(os.path.join(run_dir, "summary.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
 
