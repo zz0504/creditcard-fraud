@@ -9,6 +9,8 @@
   5 随机性分析 IF 与参考集抽样 3 个预设种子（42/52/62）报均值与波动
   6 PCA 基线   重构误差异常评分，n_components ∈ {8,16,24} 验证集 AP 选型；
                另做「29 特征 vs 仅 V1–V28」特征消融（优化方案 §四.2）
+  7 分数融合   IF/LOF/PCA(V-only) rank 归一化等权融合（±LR 参照），验证集 F2 定阈值
+  8 少标签     LR 仅用 k ∈ {10,50} 个训练欺诈标签，5 次预注册抽样，报均值±波动
 另含：逐条与批量评分一致性校验、图表输出、模型包保存、summary.md。
 
 v1.1（优化方案 §三.2 / §六）：
@@ -29,6 +31,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.stats import rankdata
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import RobustScaler
 
@@ -90,6 +93,48 @@ def run_pca_baseline(Xn_fit, Xva, Xte, yva, yte, n_components, seed, label=None)
                predict_sec_test=round(score_sec, 2),
                **{k: m[k] for k in METRIC_KEYS})
     return row, s_va, s_te, tau
+
+
+def rank_norm(s: np.ndarray) -> np.ndarray:
+    """分数 → 本集合内百分位 [0,1]（并列取平均名次），消除各模型分数量纲差异。"""
+    return rankdata(s) / len(s)
+
+
+def run_fusion(name: str, components: dict, yva, yte, scope="fusion_rank_avg"):
+    """实验 7：各组件验证/测试分数分别 rank 归一化后等权平均，验证集 F2 定阈值。
+
+    components: {组件名: (s_va, s_te)}；含 LR 的组合须在名称中标注（信息条件不同）。
+    """
+    s_va = np.mean([rank_norm(sv) for sv, _ in components.values()], axis=0)
+    s_te = np.mean([rank_norm(st) for _, st in components.values()], axis=0)
+    tau = evaluate.f2_threshold(yva, s_va)
+    m = evaluate.metrics_at(yte, s_te, tau)
+    return dict(model=name, train_scope=scope, config="+".join(components), seed="-",
+                threshold=round(tau, 6), val_ap=evaluate.ap(yva, s_va),
+                test_ap=evaluate.ap(yte, s_te),
+                test_trapz_pr_auc=evaluate.trapz_pr_auc(yte, s_te),
+                fit_sec=0.0, predict_sec_val=0.0, predict_sec_test=0.0,
+                **{k: m[k] for k in METRIC_KEYS})
+
+
+def run_few_label_lr(Xtr, ytr, normal_mask, Xva, yva, Xte, yte, k, n_reps, seed):
+    """实验 8：LR 仅用 k 个训练欺诈标签（正常样本全量），预注册种子重复 n_reps 次。"""
+    fraud_idx = np.where(ytr == 1)[0]
+    rows = []
+    for rep in range(n_reps):
+        rng = np.random.default_rng(seed + rep)  # 预注册种子序列，不挑选效果好的一次
+        chosen = rng.choice(fraud_idx, size=k, replace=False)
+        mask = normal_mask.copy()
+        mask[chosen] = True
+        m_lr = train.make_lr(config.SEEDS[0]).fit(Xtr[mask], ytr[mask])
+        s_va = m_lr.predict_proba(Xva)[:, 1]
+        s_te = m_lr.predict_proba(Xte)[:, 1]
+        tau = evaluate.f2_threshold(yva, s_va)
+        m = evaluate.metrics_at(yte, s_te, tau)
+        rows.append(dict(k=k, rep=rep, n_fraud_used=k, threshold=round(tau, 6),
+                         val_ap=evaluate.ap(yva, s_va), test_ap=evaluate.ap(yte, s_te),
+                         **{kk: m[kk] for kk in ("alerts", "TP", "FP", "recall", "precision", "F1", "F2")}))
+    return rows
 
 
 def main():
@@ -259,8 +304,8 @@ def main():
     Xv_n = scaler_v.transform(Xv_all[normal_mask])
     Xv_va = scaler_v.transform(val_df[data.V_COLS].to_numpy(dtype=float))
     Xv_te = scaler_v.transform(test_df[data.V_COLS].to_numpy(dtype=float))
-    row_v, _, _, _ = run_pca_baseline(Xv_n, Xv_va, Xv_te, yva, yte, best_nc, config.SEEDS[0],
-                                      label=f"PCA(n={best_nc}, 仅V1-V28)")
+    row_v, s_va_pca_v, s_te_pca_v, _ = run_pca_baseline(Xv_n, Xv_va, Xv_te, yva, yte, best_nc, config.SEEDS[0],
+                                                        label=f"PCA(n={best_nc}, 仅V1-V28)")
     best_29 = dict(best)
     best_29["model"] = f"PCA(n={best_nc}, 29特征)"
     df_pca_v = pd.DataFrame([best_29, row_v])
@@ -268,6 +313,36 @@ def main():
     mf["pca"] = {"grid": df_pca.to_dict(orient="records"),
                  "feature_ablation": df_pca_v.to_dict(orient="records"),
                  "selected_n_components": best_nc}
+
+    # ---------------- 实验 7：分数融合（优化方案 §四.3） ----------------
+    log("实验 7 分数融合：rank 归一化等权平均（各组件分数在验证/测试集内各自归一化）")
+    comp_us = {"IF-full": (s_va_if, s_te_if), "LOF-20k": (s_va_lof, s_te_lof),
+               f"PCA(n={best_nc},仅V)": (s_va_pca_v, s_te_pca_v)}
+    comp_ss = dict(comp_us, **{"LR(监督参照)": (s_va_lr, s_te_lr)})
+    fusion_rows = [
+        run_fusion("融合:IF+LOF+PCA(无监督)", comp_us, yva, yte),
+        run_fusion("融合:IF+LOF+PCA+LR(含监督信号)", comp_ss, yva, yte, scope="fusion_rank_avg+lr"),
+    ]
+    df_fusion = pd.DataFrame(fusion_rows)
+    log("\n" + df_fusion.to_string(index=False))
+    mf["fusion"] = {"rows": df_fusion.to_dict(orient="records"),
+                    "note": "rank 归一化等权平均；±LR 版本含监督信号，信息条件不同，不与无监督组混同比较"}
+
+    # ---------------- 实验 8：少标签场景（优化方案 §四.3） ----------------
+    log("实验 8 少标签：LR 仅用 k∈{10,50} 个训练欺诈标签（正常样本全量），5 次预注册抽样")
+    few_rows = []
+    for k in (10, 50):
+        few_rows.extend(run_few_label_lr(Xtr, ytr, normal_mask, Xva, yva, Xte, yte,
+                                         k=k, n_reps=5, seed=1000))
+    df_few = pd.DataFrame(few_rows)
+    few_summary = df_few.groupby("k")[["val_ap", "test_ap", "recall", "precision", "F2"]].agg(["mean", "std"])
+    few_summary.columns = [f"{a}_{b}" for a, b in few_summary.columns]
+    few_summary = few_summary.reset_index()
+    log("\n" + df_few.to_string(index=False))
+    log("少标签汇总（均值）:\n" + few_summary.to_string(index=False))
+    mf["few_label"] = {"rows": df_few.to_dict(orient="records"),
+                       "summary": few_summary.to_dict(orient="records"),
+                       "note": "预注册种子 1000..1004，不挑选效果好的一次；对照为全标签 LR（342 个欺诈）"}
 
     # ---------------- 一致性校验：逐条 vs 批量 ----------------
     pkg = predict.load_model(os.path.join(config.MODELS_DIR, "if_full_seed42.joblib"))
@@ -290,6 +365,9 @@ def main():
     df_seeds.to_csv(os.path.join(res_dir, "seed_stability.csv"), index=False)
     df_pca.to_csv(os.path.join(res_dir, "pca_baseline.csv"), index=False)
     df_pca_v.to_csv(os.path.join(res_dir, "pca_feature_ablation.csv"), index=False)
+    df_fusion.to_csv(os.path.join(res_dir, "fusion.csv"), index=False)
+    df_few.to_csv(os.path.join(res_dir, "few_label.csv"), index=False)
+    few_summary.to_csv(os.path.join(res_dir, "few_label_summary.csv"), index=False)
 
     mf["timing"]["total_sec"] = round(time.perf_counter() - t_start, 2)
     mf["algo_comparison"] = df_main[["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
@@ -298,7 +376,7 @@ def main():
 
     write_summary(run_dir, d, df_main, df_ablation_train, df_ablation_amt, df_thresholds,
                   df_seeds, seed_summary, consistency, if_cfg, lof_nn, run_id,
-                  df_pca, df_pca_v, best_nc)
+                  df_pca, df_pca_v, best_nc, df_fusion, df_few, few_summary)
     log(f"全部结果、图表、manifest 与 summary 已写入 {run_dir}")
 
 
@@ -340,7 +418,8 @@ def make_figures(fig_dir, yte, s_if, s_lof, s_lr, tau_if, df_th):
 
 
 def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summary,
-                  consistency, if_cfg, lof_nn, run_id, df_pca, df_pca_v, best_nc):
+                  consistency, if_cfg, lof_nn, run_id, df_pca, df_pca_v, best_nc,
+                  df_fusion, df_few, few_summary):
     lines = [
         "# 实验汇总（真实运行输出，v1.1）", "",
         f"- run_id: `{run_id}`（完整 manifest 见 manifest.json）",
@@ -361,6 +440,12 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
         df_pca.to_markdown(index=False), "",
         "## 实验 6b PCA 特征消融（29 特征 vs 仅 V1–V28）",
         df_pca_v.to_markdown(index=False), "",
+        "## 实验 7 分数融合（rank 归一化等权平均；±LR 版含监督信号，信息条件不同）",
+        df_fusion.to_markdown(index=False), "",
+        "## 实验 8 少标签 LR（k 个训练欺诈标签，5 次预注册抽样）",
+        df_few.to_markdown(index=False), "",
+        "### 少标签汇总（均值±波动）",
+        few_summary.to_markdown(index=False), "",
         f"- 逐条 vs 批量评分一致性: {consistency}", "",
         "说明: 主实验 IF/LOF 仅用训练集正常样本拟合（半监督设定）；LR 为使用全部标签的监督参照，"
         "两者信息条件不同。AP=average_precision_score；trapz PR-AUC 为梯形积分，单独列示。",
