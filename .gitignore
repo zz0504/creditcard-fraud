@@ -8,6 +8,9 @@ models/
 outputs/
 app.db
 
+# 运行日志
+outputs_run.log
+
 # 系统
 .DS_Store
 
