@@ -1,529 +1,436 @@
 # -*- coding: utf-8 -*-
-"""检测系统界面（app.py）：Streamlit + SQLite。
-
-启动：cd creditcard_fraud && streamlit run app.py
-页面：数据导入 / 模型管理 / 交易检测 / 结果分析
-纪律：界面刷新不触发训练；只加载本地训练的模型包；训练流程不读取测试标签。
-
-v1.1 修复（优化方案 §二.2 / §三.1 / §三.3）：
-- 数据导入：validate(原始) → cast(int)；以内容摘要为键，仅当文件变化才重新处理；
-  无效上传不覆盖已加载的有效状态；按钮更名「核验并登记数据集」；上传文件记录真实
-  内容 SHA-256；去重状态跨页面重跑保持稳定；
-- 交易检测：评分缓存键 = 输入内容摘要 + 模型包；调阈值/导出模型调用 0 次；
-  threshold 与 is_suspicious 经 predict.apply_threshold 原子更新，页面、图表、
-  导出与运行记录引用同一对象；区分「模型默认阈值」与「本次演示阈值」；
-- 单笔检测：显式拒绝空字段；负金额由 check_columns 拦截；
-- 结果分析：读取原子更新后的阈值；无正样本时不展示 AP。
-"""
-
+"""Guided local research workbench. No training, uploads to third parties or DB writes."""
 import hashlib
-import os
-import sqlite3
+import html
+import io
+import json
 import time
 import uuid
+from pathlib import Path
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 import config
-import data
 import evaluate
 import features
 import predict
+import ui_logic as ui
 
-st.set_page_config(page_title="信用卡欺诈异常检测系统", page_icon="🛡", layout="wide")
+st.set_page_config(page_title='交易守望 · 信用卡异常检测', page_icon='◈', layout='wide')
+st.markdown('''<style>
+:root{--paper:#F5F1E6;--paper-deep:#EDE7D8;--card:#FBF8F0;--ink:#1B2A4A;--ink-soft:#4A5670;--green:#1E5C46;--green-deep:#174A39;--cinnabar:#B3372B;--hairline:rgba(27,42,74,.28);--hairline-soft:rgba(27,42,74,.16);--serif:"Noto Serif SC","Songti SC","STSong",serif}
+.stApp{background:var(--paper);color:var(--ink);font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+[data-testid="stHeader"]{background:rgba(245,241,230,.95);border-bottom:1px solid var(--hairline-soft)}
+[data-testid="stMainBlockContainer"]{max-width:1280px;padding-top:4.9rem;padding-bottom:3rem}
+[data-testid="stSidebar"]{background:var(--paper-deep);border-right:1px solid var(--hairline-soft)}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:.65rem}
+h1,h2,h3{font-family:var(--serif);color:var(--ink);letter-spacing:.01em!important}h1{font-size:2rem!important;font-weight:700!important}h2{font-size:1.3rem!important}h3{font-size:1.05rem!important}
+[data-testid="stCaptionContainer"]{color:var(--ink-soft)}
+[data-testid="stMetric"]{background:transparent;border:0;border-bottom:1px solid var(--hairline);border-radius:0;padding:6px 2px 14px}
+[data-testid="stMetricValue"]{color:var(--ink);font-family:var(--serif);font-size:1.85rem;font-variant-numeric:tabular-nums}
+[data-testid="stMetricLabel"]{color:var(--ink-soft);font-size:12.5px;letter-spacing:.06em}
+[data-testid="stVerticalBlockBorderWrapper"]>div{border-color:var(--hairline-soft)!important;border-radius:3px!important}
+[data-testid="stBaseButton-primary"]{background:var(--green);border-color:var(--green);border-radius:3px;min-height:42px;font-weight:600;transition:background 90ms steps(2,end)}
+[data-testid="stBaseButton-primary"]:hover{background:var(--green-deep);border-color:var(--green-deep)}
+[data-testid="stBaseButton-secondary"],[data-testid="stBaseButton-secondaryFormSubmit"]{border-radius:3px;border-color:var(--hairline);color:var(--ink);min-height:40px;transition:background 90ms steps(2,end)}
+[data-testid="stBaseButton-secondary"]:hover{border-color:var(--green);color:var(--green)}
+[data-testid="stSidebar"] button{justify-content:flex-start;width:100%;border-radius:3px}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"]{background:var(--paper);border:1px solid var(--hairline);color:var(--green);font-weight:650;box-shadow:none}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"]:hover{background:var(--card)}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"]{background:transparent;border:1px solid transparent;color:var(--ink-soft)}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"]:hover{color:var(--ink);border-color:var(--hairline-soft)}
+[data-testid="stFileUploaderDropzone"]{border:1px dashed var(--hairline);border-radius:3px;background:var(--card)}
+[data-testid="stDataFrame"],[data-testid="stTable"]{border:1px solid var(--hairline-soft);border-radius:3px;overflow:hidden}
+[data-testid="stMain"] a{color:var(--green)}
+.guilloche{height:30px;margin:4px 0 18px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='30'%3E%3Cpath d='M0 15 Q 17.5 3 35 15 T 70 15 T 105 15 T 140 15' fill='none' stroke='%231E5C46' stroke-width='1' opacity='.5'/%3E%3Cpath d='M0 15 Q 17.5 27 35 15 T 70 15 T 105 15 T 140 15' fill='none' stroke='%231B2A4A' stroke-width='1' opacity='.38'/%3E%3Cpath d='M0 22.5 Q 17.5 13 35 22.5 T 70 22.5 T 105 22.5 T 140 22.5' fill='none' stroke='%231B2A4A' stroke-width='.6' opacity='.22'/%3E%3C/svg%3E");background-repeat:repeat-x}
+.brand{font-family:var(--serif);font-size:20px;font-weight:700;color:var(--ink);margin:12px 0 0;letter-spacing:.04em}
+.brand-sub{font-size:10.5px;letter-spacing:2.2px;color:var(--ink-soft);margin:4px 0 22px}
+.hero{padding:0;background:transparent;margin:0 0 22px}
+.hero h1{color:var(--ink)!important;font-size:2.35rem!important;font-family:var(--serif)!important;max-width:760px;line-height:1.4!important;margin:14px 0 14px}
+.hero p{max-width:680px;color:var(--ink-soft);font-size:15px;line-height:1.85;margin:0}
+.voucher{padding:17px 20px;background:var(--card);border:1px solid var(--hairline-soft);border-top:1px solid var(--hairline);border-bottom:1px solid var(--hairline);border-radius:0;margin-bottom:0}
+.voucher-num{font-family:var(--serif);color:var(--green);font-weight:700;font-size:13px;font-style:italic}
+.voucher-title{font-family:var(--serif);font-weight:700;margin:9px 0 7px;font-size:16px;color:var(--ink)}
+.voucher-copy{font-size:13px;color:var(--ink-soft);line-height:1.7}
+.voucher-row{display:flex;gap:0;flex-wrap:wrap}
+.voucher-row .voucher{flex:1 1 220px;border-left-width:0;margin-left:1px}
+.voucher-row .voucher:first-child{border-left-width:1px;margin-left:0}
+[data-testid="stExpander"],[data-testid="stExpanderDetails"]{border-radius:3px!important}
+[data-testid="stForm"],[data-testid="stForm"]>div{border-radius:3px!important}
+[data-testid="stNumberInput"],[data-testid="stNumberInput"]>div,[data-testid="stSelectbox"]>div>div,[data-testid="stRadio"] label,[data-testid="stTextInput"]>div>div{border-radius:3px!important}
+[data-testid="stDataFrame-hover"]{border-radius:3px!important}
+.stamp{display:inline-block;border:2px double var(--cinnabar);color:var(--cinnabar);border-radius:5px;padding:2px 10px;font-size:12.5px;font-weight:700;letter-spacing:.15em;transform:rotate(-2.5deg);font-family:var(--serif)}
+.section-kicker{font-family:var(--serif);font-size:12.5px;font-weight:700;color:var(--ink);margin-bottom:6px;letter-spacing:.08em}
+.section-kicker:before{content:"";display:inline-block;width:14px;height:1px;background:var(--green);vertical-align:middle;margin-right:8px}
+.note{background:var(--paper-deep);border:1px solid var(--hairline-soft);border-radius:0;padding:13px 17px;color:var(--ink-soft);font-size:12.5px;line-height:1.7;margin:12px 0}
+@media(max-width:700px){.hero h1{font-size:1.7rem!important}[data-testid="stMainBlockContainer"]{padding-top:4.6rem}.voucher-row{flex-direction:column}.voucher-row .voucher{border-left-width:1px}}
+</style>''', unsafe_allow_html=True)
 
-# ---------------- 主题：深空监控指挥舱（FUI/HUD） ----------------
-TECH_CSS = """
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&family=Rajdhani:wght@500;600;700&display=swap');
-
-:root {
-  --hud-bg: #070b16;
-  --hud-panel: rgba(16, 26, 51, .82);
-  --hud-line: rgba(56, 189, 248, .22);
-  --cyan: #00e5ff;
-  --cyan-soft: #67e8f9;
-  --violet: #8b5cf6;
-  --amber: #fbbf24;
-  --ink: #dbe7ff;
-  --ink-dim: #8fa8cf;
-  --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
-  --disp: "Orbitron", "PingFang SC", sans-serif;
-}
-
-/* 底层氛围：深空渐变 + 扫描网格 */
-.stApp {
-  background:
-    radial-gradient(1100px 520px at 85% -8%, rgba(0, 229, 255, .09), transparent 60%),
-    radial-gradient(900px 520px at -8% 108%, rgba(139, 92, 246, .11), transparent 55%),
-    var(--hud-bg);
-  color: var(--ink);
-}
-.stApp::before {
-  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
-  background-image:
-    linear-gradient(rgba(56, 189, 248, .04) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(56, 189, 248, .04) 1px, transparent 1px);
-  background-size: 44px 44px;
-}
-.main .block-container { z-index: 1; padding-top: 2.2rem; }
-[data-testid="stHeader"] { background: transparent; }
-
-/* 顶部流动扫描光带 */
-.hud-topbar {
-  position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 999;
-  background: linear-gradient(90deg, transparent, var(--cyan), var(--violet), transparent);
-  background-size: 200% 100%;
-  animation: hud-scan 6s linear infinite;
-  box-shadow: 0 0 14px rgba(0, 229, 255, .55);
-}
-@keyframes hud-scan { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
-
-/* 标题 */
-h1 {
-  font-family: var(--disp);
-  background: linear-gradient(92deg, #67e8f9 10%, #818cf8 55%, #c084fc 95%);
-  -webkit-background-clip: text; background-clip: text; color: transparent;
-  letter-spacing: 1.5px; margin-bottom: .4rem;
-}
-h2, h3 { color: #9fb6e8; letter-spacing: .5px; }
-hr { border-color: var(--hud-line); }
-
-/* 侧栏：暗舱 + 右缘霓虹 */
-[data-testid="stSidebar"] {
-  background: linear-gradient(180deg, #0a1226 0%, #080d1c 100%);
-  border-right: 1px solid rgba(0, 229, 255, .22);
-  box-shadow: 1px 0 28px rgba(0, 229, 255, .06);
-}
-[data-testid="stSidebar"] * { color: #c9d7f2; }
-
-/* 侧栏模块化导航 */
-.hud-nav-header {
-  font-family: var(--mono); font-size: .7rem; letter-spacing: 3px;
-  color: #5f7bab; text-transform: uppercase;
-  border-bottom: 1px solid var(--hud-line);
-  padding-bottom: 8px; margin: 4px 0 14px;
-}
-[data-testid="stSidebar"] [data-testid="stElementContainer"] { width: 100%; }
-[data-testid="stSidebar"] [data-testid="stElementContainer"] button[data-testid^="stBaseButton-"] {
-  width: 100%; display: flex; align-items: center; justify-content: flex-start;
-  text-align: left; font-family: var(--mono); font-size: .92em; letter-spacing: 1.5px;
-  color: #9fb6e8;
-  background: linear-gradient(180deg, rgba(16, 26, 50, .75), rgba(10, 16, 33, .75));
-  border: 1px solid rgba(56, 189, 248, .16);
-  border-left: 3px solid rgba(56, 189, 248, .35);
-  border-radius: 6px; padding: 11px 14px; margin-bottom: 8px;
-  transition: all .22s ease;
-}
-[data-testid="stSidebar"] button[data-testid^="stBaseButton-"]:hover {
-  border-color: rgba(0, 229, 255, .45); border-left-color: var(--cyan);
-  color: #cfe9ff; box-shadow: 0 0 14px rgba(0, 229, 255, .15); transform: none;
-}
-[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] {
-  border-color: rgba(0, 229, 255, .55); border-left: 3px solid var(--cyan);
-  background: linear-gradient(90deg, rgba(0, 229, 255, .14), rgba(16, 26, 50, .8) 55%);
-  color: #d6f6ff;
-  box-shadow: 0 0 18px rgba(0, 229, 255, .18), inset 0 0 24px rgba(0, 229, 255, .05);
-}
-.hud-nav-status {
-  font-family: var(--mono); font-size: .74rem; letter-spacing: 2px;
-  color: var(--cyan-soft); margin-top: 8px; padding: 8px 12px;
-  border: 1px dashed rgba(0, 229, 255, .35); border-radius: 6px;
-  text-shadow: 0 0 10px rgba(0, 229, 255, .35);
-}
-
-/* 指标卡：HUD 角标面板 */
-[data-testid="stMetric"] {
-  position: relative; overflow: hidden;
-  background: linear-gradient(180deg, rgba(18, 30, 58, .88), rgba(10, 16, 33, .88));
-  border: 1px solid var(--hud-line); border-radius: 4px;
-  padding: 16px 18px 14px;
-  transition: box-shadow .25s ease, border-color .25s ease;
-}
-[data-testid="stMetric"]:hover {
-  border-color: rgba(0, 229, 255, .55);
-  box-shadow: 0 0 22px rgba(0, 229, 255, .18), inset 0 0 30px rgba(0, 229, 255, .04);
-}
-[data-testid="stMetric"]::before {
-  content: ""; position: absolute; top: 0; left: 0; width: 14px; height: 14px;
-  border-top: 2px solid var(--cyan); border-left: 2px solid var(--cyan); opacity: .8;
-}
-[data-testid="stMetric"]::after {
-  content: ""; position: absolute; bottom: 0; right: 0; width: 14px; height: 14px;
-  border-bottom: 2px solid var(--violet); border-right: 2px solid var(--violet); opacity: .8;
-}
-[data-testid="stMetricLabel"] {
-  color: var(--ink-dim); text-transform: uppercase; letter-spacing: 2px; font-size: .72rem;
-}
-[data-testid="stMetricValue"] {
-  font-family: var(--mono); color: var(--cyan-soft);
-  text-shadow: 0 0 16px rgba(0, 229, 255, .4); letter-spacing: .5px;
-}
-
-/* 按钮：能量注入 */
-.stButton > button {
-  background: linear-gradient(135deg, rgba(0, 229, 255, .13), rgba(139, 92, 246, .15));
-  color: #9fe8ff; border: 1px solid rgba(0, 229, 255, .45); border-radius: 8px;
-  font-weight: 600; letter-spacing: 1px; transition: all .22s ease;
-}
-.stButton > button:hover {
-  border-color: var(--cyan); color: #d6f6ff;
-  box-shadow: 0 0 18px rgba(0, 229, 255, .35); transform: translateY(-1px);
-}
-.stButton > button:disabled { opacity: .4; box-shadow: none; }
-
-/* 上传区：虚空闸门 */
-[data-testid="stFileUploaderDropzone"] {
-  background: rgba(11, 18, 36, .6);
-  border: 1.5px dashed rgba(56, 189, 248, .4); border-radius: 10px;
-  transition: all .25s ease;
-}
-[data-testid="stFileUploaderDropzone"]:hover {
-  border-color: var(--cyan); box-shadow: 0 0 16px rgba(0, 229, 255, .22);
-}
-
-/* Tabs（含新版 Streamlit 无 data-baseweb 属性的回退） */
-[data-baseweb="tab-list"], [role="tablist"] { border-bottom: 1px solid var(--hud-line); gap: 4px; }
-[data-baseweb="tab"], [role="tab"] {
-  color: #9fb6e8 !important; border-radius: 8px 8px 0 0; padding: 6px 18px;
-}
-[data-baseweb="tab"][aria-selected="true"], [role="tab"][aria-selected="true"] {
-  color: var(--cyan) !important;
-}
-[data-baseweb="tab-highlight"], [data-testid="stTabHighlight"] {
-  background: var(--cyan) !important; height: 2px;
-  box-shadow: 0 0 10px rgba(0, 229, 255, .8);
-}
-
-/* 滑块（阈值控制，role 选择器兼容新版） */
-[data-baseweb="slider"] [role="slider"], [data-testid="stSlider"] [role="slider"] {
-  background: var(--cyan); border-color: #0a0f1e;
-  box-shadow: 0 0 12px rgba(0, 229, 255, .7);
-}
-
-/* 侧栏导航 hover（新版 radio 结构） */
-label[data-testid="stRadioOption"]:hover { color: var(--cyan-soft); }
-
-/* 数据表 / 提示 / 代码 */
-[data-testid="stDataFrame"] {
-  border: 1px solid var(--hud-line); border-radius: 10px; overflow: hidden;
-}
-[data-testid="stTable"] {
-  background: rgba(13, 21, 42, .72); border: 1px solid var(--hud-line); border-radius: 10px;
-}
-[data-testid="stAlert"] {
-  background: rgba(13, 21, 42, .82); border: 1px solid rgba(0, 229, 255, .3);
-  border-radius: 8px; backdrop-filter: blur(4px);
-}
-[data-testid="stCodeBlock"] pre {
-  background: #0a1122 !important; border: 1px solid var(--hud-line); border-radius: 8px;
-}
-[data-testid="stCaption"], .stCaption { color: #7d93bd; }
-.stMarkdown table { color: var(--ink); }
-
-/* 滚动条 */
-::-webkit-scrollbar { width: 9px; height: 9px; }
-::-webkit-scrollbar-track { background: #0a0f1e; }
-::-webkit-scrollbar-thumb { background: #1c2a4a; border-radius: 6px; }
-::-webkit-scrollbar-thumb:hover { background: #28407a; }
-</style>
-"""
-st.markdown(TECH_CSS + '<div class="hud-topbar"></div>', unsafe_allow_html=True)
-
-# 图表配套暗色主题
-plt.rcParams.update({
-    "figure.facecolor": "#0d1526", "axes.facecolor": "#0d1526",
-    "axes.edgecolor": "#27406e", "axes.labelcolor": "#cfe3ff",
-    "text.color": "#cfe3ff", "xtick.color": "#8fa8cf", "ytick.color": "#8fa8cf",
-    "grid.color": "#1a2a4d", "font.sans-serif": ["PingFang SC", "Heiti TC", "Arial Unicode MS"],
-    "axes.unicode_minus": False,
-})
+DEFAULTS = dict(page='开始使用', dataset=None, source_name=None, input_digest=None,
+                result=None, base_scores=None, result_meta=None, selected_model=None,
+                source_mode='使用演示数据', history=[])
+for key, value in DEFAULTS.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
 
 
-# ---------------- SQLite ----------------
-
-def db_conn():
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("""CREATE TABLE IF NOT EXISTS datasets
-                    (sha256 TEXT, n_rows INTEGER, n_fraud INTEGER, imported_at TEXT)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS runs
-                    (run_id INTEGER PRIMARY KEY AUTOINCREMENT, model_version TEXT,
-                     threshold REAL, n_rows INTEGER, n_alerts INTEGER,
-                     output_path TEXT, created_at TEXT)""")
-    return conn
+def goto(page):
+    st.session_state.page = page
 
 
-def record_run(model_version, threshold, n_rows, n_alerts, output_path):
-    with db_conn() as conn:
-        conn.execute("INSERT INTO runs(model_version, threshold, n_rows, n_alerts, output_path, created_at) VALUES (?,?,?,?,?,?)",
-                     (model_version, threshold, n_rows, n_alerts, output_path, time.strftime("%Y-%m-%d %H:%M:%S")))
+def goto_upload():
+    st.session_state.source_mode = '上传 CSV'
+    goto('交易检测')
 
 
-def record_dataset(sha, n_rows, n_fraud):
-    with db_conn() as conn:
-        conn.execute("INSERT INTO datasets(sha256, n_rows, n_fraud, imported_at) VALUES (?,?,?,?)",
-                     (sha, n_rows, n_fraud, time.strftime("%Y-%m-%d %H:%M:%S")))
+def clear_result():
+    for key in ('result', 'base_scores', 'result_meta'):
+        st.session_state[key] = None
 
 
-# ---------------- 会话状态 ----------------
+def change_model():
+    st.session_state.selected_model = st.session_state.model_choice
+    clear_result()
 
-_defaults = dict(df=None, pkg=None, result=None, page="数据导入",
-                 data_key=None, deduped=False,      # 数据导入：内容键 + 去重状态
-                 pkg_id=None, score_cache=None)     # 交易检测：模型标识 + 评分缓存
-for _k, _v in _defaults.items():
-    if _k not in st.session_state:
-        st.session_state[_k] = _v
 
-# ---------------- 侧栏：模块化导航 ----------------
+@st.cache_resource(show_spinner=False)
+def load_local_model(path, file_digest):
+    pkg = predict.load_model(path)
+    ui.validate_package(pkg)
+    return pkg
 
-NAV_MODULES = [("01", "📦", "数据导入"), ("02", "🧠", "模型管理"),
-               ("03", "🎯", "交易检测"), ("04", "📊", "结果分析")]
 
-st.sidebar.markdown('<div class="hud-nav-header">◈ SYSTEM MODULES</div>',
-                    unsafe_allow_html=True)
-for _idx, _icon, _name in NAV_MODULES:
-    if st.sidebar.button(f"{_idx}  {_icon}  {_name}", key=f"nav_{_name}",
-                         type="primary" if st.session_state.page == _name else "secondary"):
-        st.session_state.page = _name
-        st.rerun()  # 重渲染导航，使激活态立即指向新模块
-st.sidebar.markdown(f'<div class="hud-nav-status">▸ ACTIVE · {st.session_state.page}</div>',
-                    unsafe_allow_html=True)
-st.sidebar.caption("教学与研究原型：输出供人工复核的可疑交易提示，不接入真实支付清算。")
+@st.cache_data(show_spinner=False)
+def file_hash(path, size, mtime_ns):
+    return ui.digest_bytes(Path(path).read_bytes())
+
+
+def model_catalog():
+    catalog, errors = {}, []
+    for path in sorted(Path(config.MODELS_DIR).glob('*.joblib')):
+        try:
+            stat = path.stat()
+            digest = file_hash(str(path), stat.st_size, stat.st_mtime_ns)
+            pkg = load_local_model(str(path), digest)
+            catalog[path.name] = dict(pkg=pkg, digest=digest, name=ui.model_label(pkg), path=path)
+        except Exception as exc:
+            errors.append(f'{path.name}：{exc}')
+    return catalog, errors
+
+
+catalog, model_errors = model_catalog()
+anomaly_choices = [k for k, v in catalog.items() if v['pkg']['kind'] != 'lr']
+recommended = max(anomaly_choices, key=lambda k: catalog[k]['pkg'].get('val_metrics', {}).get('ap', -1), default=None)
+if st.session_state.selected_model not in catalog:
+    st.session_state.selected_model = recommended or next(iter(catalog), None)
+    clear_result()
+
+# A replaced file with the same name must never inherit a previous result.
+if st.session_state.result_meta:
+    current = catalog.get(st.session_state.selected_model)
+    if not current or current['digest'] != st.session_state.result_meta['model_digest']:
+        clear_result()
+
+
+@st.cache_data(show_spinner=False)
+def demo_data(path, size, mtime_ns):
+    return ui.demo_transactions(path, config.VAL_TIME_MAX, 1000)
+
+
+def get_demo():
+    path = Path(config.DATA_PATH)
+    if not path.exists():
+        raise ValueError('本机尚未配置示例数据。请在下方上传你自己的交易 CSV。')
+    stat = path.stat()
+    df = demo_data(str(path), stat.st_size, stat.st_mtime_ns)
+    digest = ui.digest_bytes(df.to_csv(index=False).encode())
+    return df, digest
+
+
+def set_dataset(df, digest, name):
+    if st.session_state.input_digest != digest:
+        clear_result()
+    st.session_state.dataset = df
+    st.session_state.input_digest = digest
+    st.session_state.source_name = name
+
+
+def run_detection():
+    df = st.session_state.dataset
+    if df is None or not catalog:
+        return
+    entry = catalog[st.session_state.selected_model]
+    with st.spinner('正在检测交易，请稍候…'):
+        started = time.perf_counter()
+        base = ui.score_in_batches(df, entry['pkg'])
+        duration = time.perf_counter() - started
+    meta = dict(run_id=uuid.uuid4().hex[:12], model_name=entry['name'],
+                model_file=st.session_state.selected_model, model_digest=entry['digest'],
+                input_digest=st.session_state.input_digest, source_name=st.session_state.source_name,
+                default_threshold=float(entry['pkg']['threshold']), duration=duration,
+                created_at=time.strftime('%Y-%m-%d %H:%M:%S'), kind=entry['pkg']['kind'])
+    st.session_state.base_scores = base
+    st.session_state.result = ui.threshold_result(base, meta['default_threshold'])
+    st.session_state.result_meta = meta
+    st.session_state.history = (st.session_state.history + [dict(meta, n_rows=len(base))])[-20:]
+    goto('检测结果')
+    st.rerun()
+
+
+def header(kicker, heading, subtitle):
+    st.title(heading)
+    st.caption(subtitle)
+
+
+with st.sidebar:
+    st.markdown('<div class="brand">交易守望</div><div class="brand-sub">TRANSACTION WATCH</div>', unsafe_allow_html=True)
+    for name in ['开始使用', '交易检测', '检测结果', '研究资料', '使用帮助']:
+        st.button(name, key=f'nav_{name}', type='primary' if st.session_state.page == name else 'secondary',
+                  on_click=goto, args=(name,), width='stretch')
+    st.divider()
+    st.caption('当前工作区')
+    st.markdown(f'**{len(catalog)} 个模型可用**')
+    st.caption('本地处理 · 数据不上传第三方')
+    if st.session_state.result_meta:
+        st.caption(f'最近检测：{st.session_state.result_meta["created_at"][11:]}')
+    st.markdown('<div class="note">用于毕业设计与研究。<br>可疑交易需要人工复核。</div>', unsafe_allow_html=True)
+
 page = st.session_state.page
-
-
-# ---------------- 数据导入 ----------------
-
-if page == "数据导入":
-    st.title("数据导入")
-    up = st.file_uploader("上传 CSV（须含 Time、V1–V28、Amount、Class）", type="csv")
-    use_default = st.checkbox("或使用本地默认数据集 creditcard.csv", value=True)
-    try:
-        if up is not None:
-            if up.size == 0:
-                st.error("文件为空，请重新上传。")
+if page == '开始使用':
+    st.markdown('<div class="guilloche"></div>', unsafe_allow_html=True)
+    st.markdown('''<div class="hero"><h1>从一份交易数据，<br>找到值得复核的线索。</h1><p>选择交易文件，让模型为每笔交易评分。筛出可疑记录、查看检测依据，再将结果下载保存。</p></div>''', unsafe_allow_html=True)
+    a, b, _ = st.columns([1.4, 1.4, 3])
+    if a.button('体验示例检测 →', type='primary', width='stretch'):
+        try:
+            df, digest = get_demo()
+            set_dataset(df, digest, '演示样本 · 测试时间段前 1,000 笔')
+            st.session_state.source_mode = '使用演示数据'
+            if catalog:
+                run_detection()
             else:
-                key = "upload:sha256:" + hashlib.sha256(up.getbuffer()).hexdigest()
-                if st.session_state.data_key != key:  # 内容变化才重新处理
-                    df_raw = pd.read_csv(up)
-                    report = data.validate(df_raw)  # 原始值校验（先于任何 cast）
-                    if report["ok"]:
-                        df_raw["Class"] = pd.to_numeric(df_raw["Class"]).astype(int)
-                        st.session_state.df = df_raw
-                        st.session_state.data_key = key
-                        st.session_state.deduped = False
-                        st.session_state.result = None
-                    else:
-                        st.error("数据核验未通过（不覆盖当前已加载数据）：")
-                        st.code("\n".join(report["problems"]))
-        elif use_default:
-            if os.path.exists(config.DATA_PATH):
-                st_ = os.stat(config.DATA_PATH)
-                key = f"default:{config.DATA_PATH}|{st_.st_size}|{int(st_.st_mtime)}"
-                if st.session_state.data_key != key:
-                    df_raw = pd.read_csv(config.DATA_PATH)
-                    report = data.validate(df_raw)
-                    if report["ok"]:
-                        df_raw["Class"] = pd.to_numeric(df_raw["Class"]).astype(int)
-                        st.session_state.df = df_raw
-                        st.session_state.data_key = key
-                        st.session_state.deduped = False
-                        st.session_state.result = None
-                    else:
-                        st.error("数据核验未通过：")
-                        st.code("\n".join(report["problems"]))
-            else:
-                st.warning(f"未找到默认数据集 {config.DATA_PATH}")
+                st.error('暂无可用模型，请查看研究资料中的说明。')
+        except Exception as exc:
+            st.error(f'示例暂不可用：{exc}')
+    b.button('上传我的交易', on_click=goto_upload, width='stretch')
+    st.caption('示例来自本地数据的测试时间段，按时间取前 1,000 笔，不按标签挑选；仅用于熟悉操作。')
+    st.write('')
+    st.markdown('<div class="voucher-row">'
+                '<div class="voucher"><div class="voucher-num">第一联</div><div class="voucher-title">准备交易数据</div><div class="voucher-copy">上传 CSV，或直接使用示例。页面会先检查格式。</div></div>'
+                '<div class="voucher"><div class="voucher-num">第二联</div><div class="voucher-title">运行异常检测</div><div class="voucher-copy">选择模型后开始检测，使用验证集确定的默认阈值。</div></div>'
+                '<div class="voucher"><div class="voucher-num">第三联</div><div class="voucher-title">复核与导出</div><div class="voucher-copy">优先看可疑记录。下载完整结果，保留模型与阈值信息。</div></div>'
+                '</div>', unsafe_allow_html=True)
+    left, right = st.columns([1.7, 1])
+    with left, st.container(border=True):
+        st.subheader('第一次使用，从示例开始')
+        st.write('不需要手动输入 29 个匿名特征。点击“体验示例检测”，先看一份真实的检测结果，再替换成自己的文件。')
+        st.caption('“可疑”是模型给出的复核提示；未标记也不代表交易已被证明安全。')
+    with right, st.container(border=True):
+        st.subheader('需要准备什么？')
+        st.write('CSV 文件，包含 V1–V28 与 Amount。')
+        st.caption('Time 和 Class 可选。没有 Class 也可以检测；有真实标签才展示效果指标。')
+        st.button('查看文件格式与操作说明', on_click=goto, args=('使用帮助',))
 
-        if st.session_state.df is not None:
-            df = st.session_state.df
-            c1, c2, c3 = st.columns(3)
-            c1.metric("记录数", f"{len(df):,}")
-            c2.metric("欺诈 (Class=1)", f"{int(df['Class'].sum()):,}")
-            c3.metric("欺诈占比", f"{df['Class'].mean()*100:.4f}%")
-            st.write("**金额分布**", df["Amount"].describe().round(2))
-            if st.button("核验并登记数据集（全字段去重保留首条）",
-                         disabled=st.session_state.deduped):
-                if up is not None:
-                    sha = hashlib.sha256(up.getbuffer()).hexdigest()
-                else:
-                    sha = data.sha256_of(config.DATA_PATH)
-                df2, rep = data.dedup_keep_first(df)
-                record_dataset(sha, rep["n_after"], rep["fraud_after"])
-                st.session_state.df = df2
-                st.session_state.deduped = True
-                st.success(f"去重完成：{rep['n_before']} → {rep['n_after']}（移除 {rep['removed']} 条，"
-                           f"欺诈 {rep['fraud_before']} → {rep['fraud_after']}），"
-                           f"已登记到 SQLite（SHA-256 {sha[:16]}...）。")
-            if st.session_state.deduped:
-                st.caption("数据集已核验并登记；正式训练通过 python experiments.py 执行，本页面不触发训练。")
-    except Exception as e:  # 解析失败等
-        st.error(f"读取失败：{e}")
-
-
-# ---------------- 模型管理 ----------------
-
-elif page == "模型管理":
-    st.title("模型管理")
-    pkgs = sorted(f for f in os.listdir(config.MODELS_DIR) if f.endswith(".joblib")) if os.path.exists(config.MODELS_DIR) else []
-    if not pkgs:
-        st.warning("models/ 下暂无模型包，请先运行: python experiments.py")
-    else:
-        rows = []
-        for f in pkgs:
-            p = predict.load_model(os.path.join(config.MODELS_DIR, f))
-            rows.append(dict(文件=f, 算法=p["kind"], 训练范围=p["train_scope"], 种子=p["seed"],
-                             配置=str(p["config"]), 阈值=round(p["threshold"], 4),
-                             log1p金额=p["log_amount"], 验证集AP=round(p["val_metrics"]["ap"], 4),
-                             sklearn=p["sklearn_version"], 创建时间=p["created_at"]))
-        st.dataframe(pd.DataFrame(rows), use_container_width=True)
-        sel = st.selectbox("选择当前模型", pkgs)
-        if st.button("加载选中模型包"):
-            st.session_state.pkg = predict.load_model(os.path.join(config.MODELS_DIR, sel))
-            st.session_state.pkg_id = sel
-            st.session_state.score_cache = None  # 换模型使评分缓存失效
-            st.session_state.result = None
-            st.success(f"已加载 {sel}（特征 {len(st.session_state.pkg['feature_names'])} 个，"
-                       f"阈值 {st.session_state.pkg['threshold']:.4f}）")
-
-
-# ---------------- 交易检测 ----------------
-
-elif page == "交易检测":
-    st.title("交易检测")
-    if st.session_state.pkg is None:
-        st.info("请先在「模型管理」加载模型包。")
-    else:
-        pkg = st.session_state.pkg
-        tab_batch, tab_single = st.tabs(["批量检测", "单笔检测"])
-
-        with tab_batch:
-            f = st.file_uploader("上传待检测 CSV（须含 V1–V28 与 Amount；Time/Class 可选）", type="csv")
-            if f is not None:
-                if f.size == 0:
-                    st.error("文件为空，请重新上传。")
-                else:
-                    try:
-                        dfp = pd.read_csv(f)
-                        predict.check_columns(dfp)  # v1.1：缺列/非有限/负金额/非法 Class
-
-                        # —— 评分缓存：键 = 输入内容摘要 + 模型包标识 ——
-                        digest = hashlib.sha256(f.getbuffer()).hexdigest()
-                        cache = st.session_state.score_cache
-                        if (cache is not None and cache["digest"] == digest
-                                and cache["pkg_id"] == st.session_state.pkg_id):
-                            res_base = cache["res"]  # 复用评分：模型调用 0 次
-                        else:
-                            res_base = predict.score_dataframe(dfp, pkg)
-                            st.session_state.score_cache = dict(digest=digest,
-                                                                pkg_id=st.session_state.pkg_id,
-                                                                res=res_base)
-
-                        smin = float(res_base["anomaly_score"].min())
-                        smax = float(res_base["anomaly_score"].max())
-                        default_tau = float(min(max(pkg["threshold"], smin), smax))
-                        if smax > smin:
-                            tau = st.slider("判定阈值（默认模型包验证集阈值）",
-                                            smin, smax, default_tau)
-                        else:
-                            tau = smax
-                            st.info(f"全部样本分数相同（{smax:.6f}），阈值固定。")
-
-                        # —— 原子更新：threshold 与 is_suspicious 一起写入同一结果对象 ——
-                        res = predict.apply_threshold(res_base, tau)
-                        st.session_state.result = res
-                        st.caption(f"模型默认阈值 {pkg['threshold']:.4f}｜本次演示阈值 {tau:.4f}"
-                                   "（演示调整不改写正式实验模型包）")
-
-                        n_alert = int(res["is_suspicious"].sum())
-                        c1, c2, c3 = st.columns(3)
-                        c1.metric("检测笔数", f"{len(res):,}")
-                        c2.metric("可疑告警", f"{n_alert:,}")
-                        c3.metric("告警占比", f"{n_alert/len(res)*100:.2f}%")
-                        show = res.sort_values("anomaly_score", ascending=False)
-                        cols = [c for c in ("anomaly_score", "is_suspicious", "Amount", "Time", "Class")
-                                if c in show.columns]
-                        st.dataframe(show[cols].head(200), use_container_width=True)
-
-                        if st.button("导出结果 CSV 并记录运行"):
-                            # v1.1：导出复用当前评分与阈值，不再重复调用模型
-                            fname = f"detect_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.csv"
-                            out = os.path.join(config.OUTPUTS_DIR, "detected", fname)
-                            predict.export_csv(res, out)
-                            record_run(f"{pkg['kind']}-{pkg['config']}-seed{pkg['seed']}", tau,
-                                       len(res), n_alert, out)
-                            st.success(f"已导出并登记：{out}")
-                    except ValueError as e:
-                        st.error(f"检测失败：{e}")
-                    except Exception as e:
-                        st.error(f"读取失败：{e}")
-
-        with tab_single:
-            st.caption("粘贴完整匿名特征行（29 个数值：V1–V28 与 Amount，逗号分隔；也可为 31 列含 Time 与 Class）")
-            txt = st.text_area("特征行", height=100,
-                               placeholder="-1.3598,-0.0728,...,149.62")
-            if st.button("单笔评分") and txt.strip():
-                try:
-                    parts = txt.replace("\n", "").split(",")
-                    if any(not p.strip() for p in parts):
-                        raise ValueError("存在空字段（连续逗号或首尾缺值），请补全 29/31 个数值")
-                    vals = [float(p) for p in parts]
-                    if len(vals) == len(features.FEATURE_COLS):
-                        row = dict(zip(features.FEATURE_COLS, vals))
-                    elif len(vals) == len(data.REQUIRED_COLS):
-                        row = dict(zip(data.REQUIRED_COLS, vals))
-                    else:
-                        raise ValueError(f"需要 {len(features.FEATURE_COLS)} 或 {len(data.REQUIRED_COLS)} 个数值，收到 {len(vals)} 个")
-                    out = predict.score_single(row, pkg)  # 含 check_columns：负金额/非法 Class 拦截
-                    st.metric("异常分数", f"{out['anomaly_score']:.6f}")
-                    st.write(("🔴 **可疑**（分数 ≥ 阈值）" if out["is_suspicious"] else "🟢 正常（分数 < 阈值）")
-                             + f"，阈值 {out['threshold']:.4f}，模型 {out['model_version']}")
-                    st.caption("异常分数为相对异常程度，未经概率校准，不代表欺诈概率。")
-                except ValueError as e:
-                    st.error(f"输入错误：{e}")
-
-
-# ---------------- 结果分析 ----------------
-
-elif page == "结果分析":
-    st.title("结果分析")
-    res = st.session_state.result
-    if res is None:
-        st.info("请先在「交易检测」完成一次批量检测。")
-    else:
-        tau = float(res["threshold"].iloc[0])  # 原子更新后的当前阈值
-        c1, c2 = st.columns(2)
-        c1.metric("检测笔数", f"{len(res):,}")
-        c2.metric("可疑告警", f"{int(res['is_suspicious'].sum()):,}")
-        if st.session_state.pkg is not None:
-            st.caption(f"模型默认阈值 {st.session_state.pkg['threshold']:.4f}｜本页演示阈值 {tau:.4f}")
-        fig, ax = plt.subplots(figsize=(6, 3.6))
-        ax.hist(res["anomaly_score"], bins=60, color="#38bdf8",
-                edgecolor="#0d1526", linewidth=.4, label="全部交易")
-        if "Class" in res.columns:
-            ax.hist(res.loc[res["Class"] == 1, "anomaly_score"], bins=60,
-                    color="#f472b6", edgecolor="#0d1526", linewidth=.4, label="欺诈")
-        ax.axvline(tau, color="#fbbf24", ls="--", lw=1.6, label=f"阈值={tau:.4f}")
-        ax.set_xlabel("异常分数"); ax.set_ylabel("笔数"); ax.set_title("分数分布")
-        ax.grid(True, alpha=.35, lw=.5)
-        ax.legend(frameon=False)
-        st.pyplot(fig)
-        plt.close(fig)
-
-        if "Class" in res.columns and not res["Class"].isna().any():
-            y_true = res["Class"].to_numpy().astype(int)
-            m = evaluate.metrics_at(y_true, res["anomaly_score"].to_numpy(), tau)
-            row = dict(精确率=round(m["precision"], 4), 召回率=round(m["recall"], 4),
-                       F1=round(m["F1"], 4), F2=round(m["F2"], 4),
-                       误报率=round(m["FPR"], 6), 告警数=m["alerts"])
-            if y_true.sum() > 0:
-                row["AP"] = round(evaluate.ap(y_true, res["anomaly_score"]), 4)
-            st.write("**效果指标（仅当输入含真实标签时显示）**")
-            st.table(pd.DataFrame([row]))
+elif page == '交易检测':
+    header('DETECTION WORKSPACE', '开始一批交易检测', '按顺序完成下面两步。无需先去其他页面登记数据或手动加载模型。')
+    left, right = st.columns([1.7, 1], gap='large')
+    with left, st.container(border=True):
+        st.markdown('<div class="section-kicker">01 · 准备数据</div>', unsafe_allow_html=True)
+        mode = st.radio('数据来源', ['使用演示数据', '上传 CSV'], key='source_mode', horizontal=True)
+        ready = False
+        if mode == '使用演示数据':
+            try:
+                df, digest = get_demo()
+                set_dataset(df, digest, '演示样本 · 测试时间段前 1,000 笔')
+                st.caption('固定的时间段样本，不去重、不挑选标签，保留原始 CSV 行号。该样本的指标不代表完整测试集成绩。')
+                ready = True
+            except Exception as exc:
+                st.warning(str(exc))
         else:
-            st.caption("输入不含 Class 标签，按任务书要求不展示效果指标。")
+            uploaded = st.file_uploader('选择交易 CSV', type=['csv'], help='UTF-8 编码；必填 V1–V28、Amount。', key='transaction_file')
+            if uploaded is not None:
+                try:
+                    raw = uploaded.getvalue()
+                    digest = ui.digest_bytes(raw)
+                    if st.session_state.input_digest != digest:
+                        candidate = ui.read_transactions(raw)
+                        set_dataset(candidate, digest, uploaded.name)
+                    ready = True
+                except Exception as exc:
+                    st.error(f'文件未通过检查：{exc}')
+                    st.caption('当前文件不能检测；上一批结果仍可在“检测结果”查看。')
+            else:
+                st.caption('上传前可在“使用帮助”下载示例 CSV。文件只在本机处理。')
+        if ready:
+            df = st.session_state.dataset
+            st.success(f'数据已准备好 · {len(df):,} 笔交易')
+            st.caption(f'当前文件：{st.session_state.source_name} ｜ {"含真实标签，可计算检测指标" if "Class" in df else "无标签，可正常检测"}')
+            preview_cols = [c for c in ['_source_row', 'Time', 'Amount', 'Class'] if c in df]
+            st.dataframe(df[preview_cols].head(5).rename(columns={'_source_row': 'CSV 行号', 'Time':'相对时间', 'Amount':'金额', 'Class':'真实标签'}), hide_index=True, width='stretch')
+            with st.expander('查看匿名特征预览'):
+                st.dataframe(df[features.FEATURE_COLS].head(5), hide_index=True, width='stretch')
+    with right, st.container(border=True):
+        st.markdown('<div class="section-kicker">02 · 选择检测模型</div>', unsafe_allow_html=True)
+        if catalog:
+            selected = st.selectbox('检测模型', list(catalog), key='model_choice', on_change=change_model,
+                index=list(catalog).index(st.session_state.selected_model),
+                format_func=lambda k: catalog[k]['name'] + (' · 推荐体验' if k == recommended else ''))
+            entry, pkg = catalog[selected], catalog[selected]['pkg']
+            descriptions = {'lof':'比较交易与邻近样本的差异，寻找局部异常。', 'lr':'利用已标注的正常与欺诈交易训练，作为监督参照。'}
+            st.write(descriptions.get(pkg['kind'], '通过随机切分寻找更容易被隔离的异常交易。'))
+            st.caption('推荐依据：已保存异常模型的验证集 AP，不依据这批数据的标签。')
+            st.metric('默认判定阈值', f'{pkg["threshold"]:.6f}')
+            st.caption('先使用默认值。完成检测后，可在高级设置中探索误报与漏报的取舍。')
+            st.button('开始检测 →', type='primary', disabled=not ready, width='stretch', on_click=None, key='run_detect')
+            if st.session_state.run_detect:
+                try:
+                    run_detection()
+                except Exception as exc:
+                    st.error(f'检测未完成：{exc}')
+        else:
+            st.warning('没有兼容的模型包。请先按项目说明生成模型。')
+    if model_errors:
+        with st.expander('未加载的模型说明'):
+            for msg in model_errors:
+                st.write(msg)
+
+elif page == '检测结果':
+    meta, res = st.session_state.result_meta, st.session_state.result
+    if res is None:
+        header('RESULTS', '还没有检测结果', '先选一份数据并运行检测，结果会在这里展示。')
+        st.button('去开始检测 →', type='primary', on_click=goto, args=('交易检测',))
+    else:
+        header('DETECTION REPORT', '这批交易，有哪些值得关注？', f'{meta["source_name"]} · {meta["model_name"]} · {meta["created_at"]}')
+        with st.expander('高级设置 · 调整本次判定阈值'):
+            st.caption('阈值越低，通常标记越多。这里只改变本次结果，不训练模型，也不改写正式实验阈值。')
+            with st.form('threshold_form'):
+                tau = st.number_input('本次阈值', value=float(res['threshold'].iloc[0]), format='%.8f', key=f'tau_{meta["run_id"]}')
+                b1, b2 = st.columns(2)
+                apply = b1.form_submit_button('应用阈值', width='stretch')
+                reset = b2.form_submit_button('恢复模型默认值', width='stretch')
+            if apply or reset:
+                try:
+                    actual = meta['default_threshold'] if reset else tau
+                    st.session_state.result = ui.threshold_result(st.session_state.base_scores, actual)
+                    # Clear form widget on next rerun, so reset displays the true value.
+                    del st.session_state[f'tau_{meta["run_id"]}']
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+            st.caption(f'模型默认阈值：{meta["default_threshold"]:.8f}；不会按当前批次的分数范围裁剪。')
+        alerts = int(res['is_suspicious'].sum())
+        cards = st.columns(4)
+        cards[0].metric('已检测交易', f'{len(res):,}')
+        cards[1].metric('建议复核', f'{alerts:,}')
+        cards[2].metric('告警占比', f'{alerts/len(res):.2%}')
+        cards[3].metric('模型评分耗时', f'{meta["duration"]:.2f} 秒')
+        st.caption(f'当前阈值 {res["threshold"].iloc[0]:.8f} · 分数越高越异常 · 可疑标记不等于已确认欺诈')
+        review, distribution, performance = st.tabs(['交易复核', '分数分布', '检测效果'])
+        with review:
+            c1, c2 = st.columns([2, 1])
+            filt = c1.radio('显示记录', ['仅看可疑', '全部交易', '未标记交易'], horizontal=True)
+            order = c2.selectbox('排序方式', ['异常分数从高到低', '原始行号'])
+            subset = res[res['is_suspicious']] if filt == '仅看可疑' else (res[~res['is_suspicious']] if filt == '未标记交易' else res)
+            subset = subset.sort_values('anomaly_score', ascending=False, kind='stable') if order.startswith('异常') else subset.sort_values('_source_row')
+            if len(subset):
+                view = subset[['_source_row','Amount','anomaly_score','is_suspicious']].copy()
+                view['is_suspicious'] = view['is_suspicious'].map({True:'建议复核',False:'未标记'})
+                if 'Class' in subset:
+                    view['Class'] = subset['Class'].map({0:'正常标签',1:'欺诈标签'})
+                view = view.rename(columns={'_source_row':'CSV 行号','Amount':'交易金额','anomaly_score':'异常分数','is_suspicious':'检测建议','Class':'真实标签'})
+                st.dataframe(view.head(500), hide_index=True, width='stretch',
+                             column_config={'异常分数':st.column_config.NumberColumn(format='%.6f'), '交易金额':st.column_config.NumberColumn(format='%.2f')})
+                st.caption(f'共 {len(subset):,} 笔，表格最多展示前 500 笔。下载文件包含本批全部交易。')
+                with st.expander('查看某笔交易的特征与判定依据'):
+                    row_id = st.selectbox('选择 CSV 行号', subset['_source_row'].head(500).tolist())
+                    row = subset.loc[subset['_source_row'] == row_id].iloc[0]
+                    st.write(f'该笔异常分数为 {row.anomaly_score:.6f}，本次阈值为 {row.threshold:.6f}。')
+                    st.caption('匿名特征没有可还原的业务含义；以下值仅供研究对照，不能解释为具体欺诈原因。')
+                    st.dataframe(pd.DataFrame({'特征':features.FEATURE_COLS,'数值':[row[c] for c in features.FEATURE_COLS]}), hide_index=True, height=220)
+            else:
+                st.info('当前筛选下没有交易。可切换“全部交易”查看本批记录。')
+        with distribution:
+            counts, edges = np.histogram(res['anomaly_score'], bins=35)
+            hist = pd.DataFrame({'分数':edges[:-1], '右边界':edges[1:], '交易数':counts})
+            bars = alt.Chart(hist).mark_bar(color='#1E5C46', opacity=.85).encode(x=alt.X('分数:Q',bin='binned'),x2='右边界:Q',y='交易数:Q',tooltip=['分数','交易数'])
+            rule = alt.Chart(pd.DataFrame({'阈值':[float(res.threshold.iloc[0])]})).mark_rule(color='#B3372B',strokeDash=[6,4],strokeWidth=2).encode(x='阈值:Q',tooltip=['阈值'])
+            st.altair_chart((bars+rule).properties(height=300), width='stretch')
+            st.caption('朱砂虚线为本次阈值。异常分数不是已校准的欺诈概率，不同模型之间也不应直接比较数值大小。')
+        with performance:
+            if 'Class' not in res:
+                st.info('本批未提供 Class 真实标签，因此只展示异常筛查结果，不计算精确率或召回率。')
+            else:
+                y = pd.to_numeric(res['Class']).to_numpy()
+                m = evaluate.metrics_at(y, res.anomaly_score.to_numpy(), float(res.threshold.iloc[0]))
+                cols = st.columns(3)
+                cols[0].metric('精确率', f'{m["precision"]:.1%}' if m['alerts'] else '不适用')
+                cols[1].metric('召回率', f'{m["recall"]:.1%}' if y.sum() else '不适用')
+                cols[2].metric('AP · 排序质量', f'{evaluate.ap(y,res.anomaly_score):.4f}' if 0 < y.sum() < len(y) else '不适用')
+                st.caption('精确率：被标记的交易中有多少真的为欺诈。召回率：真实欺诈中找到了多少。AP：在各阈值下衡量排序质量。')
+                confusion = pd.DataFrame([[m['TP'],m['FN']],[m['FP'],m['TN']]],index=['真实欺诈','真实正常'],columns=['建议复核','未标记'])
+                st.dataframe(confusion, width='stretch')
+                st.caption('这里只评价当前这批带标签数据；演示样本结果不能代替完整测试集成绩。')
+        st.divider()
+        a,b = st.columns([1,2])
+        a.download_button('下载本批完整结果 CSV', data=ui.export_bytes(res,meta['run_id'],meta['input_digest'],meta['model_digest']),file_name=f'transactions_{meta["run_id"]}.csv',mime='text/csv',type='primary',width='stretch')
+        b.button('继续检测另一批交易 →', on_click=goto,args=('交易检测',))
+        with st.expander('本次运行信息'):
+            st.json(dict(meta, effective_threshold=float(res.threshold.iloc[0])))
+
+elif page == '研究资料':
+    header('MODEL & EXPERIMENTS', '模型与实验资料', '了解当前可检测的模型，以及实验产物的来源。这个页面不会启动训练。')
+    if catalog:
+        rows = []
+        for filename, entry in catalog.items():
+            pkg=entry['pkg']
+            rows.append({'模型':entry['name'], '训练设定':'监督学习' if pkg['kind']=='lr' else '正常样本训练',
+                         '特征数':len(pkg['feature_names']),'验证集 AP':pkg.get('val_metrics',{}).get('ap'),
+                         '默认阈值':pkg['threshold'],'模型文件':filename})
+        st.dataframe(pd.DataFrame(rows),hide_index=True,width='stretch')
+    st.info('PCA 已有实验结果，但目前没有接入本检测台的兼容模型包，因此不展示为可运行模型。')
+    with st.expander('查看已保存的实验记录', expanded=True):
+        runs, incomplete = ui.completed_runs(config.RUNS_DIR)
+        st.caption('仅列出有结果表、摘要及一致性通过记录的运行；已有一致性检查不等于全部模型均完成验收。')
+        if runs:
+            run = st.selectbox('实验运行目录', runs, format_func=lambda p:p.name)
+            files=sorted((run/'results').glob('*.csv'))
+            if files:
+                f=st.selectbox('结果表',files,format_func=lambda p:p.stem)
+                st.caption('文件中的指标来自该次实验，和当前演示检测结果分别展示。')
+                try:
+                    st.dataframe(pd.read_csv(f),hide_index=True,width='stretch')
+                    st.download_button('下载这张实验结果表',f.read_bytes(),file_name=f.name,mime='text/csv')
+                except Exception as exc:
+                    st.warning(f'无法读取该结果表：{exc}')
+            else:
+                st.warning('这个目录没有结果 CSV，不能视为完整实验。')
+        else:
+            st.caption('尚无可读取的实验运行目录。')
+        if incomplete:
+            st.caption(f'另有 {len(incomplete)} 个目录未满足上述完成条件，未纳入结果选择。原文件保留。')
+    st.caption('正式训练与评价使用项目脚本。完整数据处理、模型拟合和演示检测是不同操作，请参照 README。')
+
+elif page == '使用帮助':
+    header('QUICK GUIDE', '三步完成第一次检测', '不需要了解所有算法参数，也可以使用这个工作台。')
+    for title, text in [('1　先试示例','回到“开始使用”，点击“体验示例检测”。系统会加载已训练模型并运行本地示例。'),
+                        ('2　换成你的数据','进入“交易检测”，选择“上传 CSV”。检查通过后选择模型，点击“开始检测”。'),
+                        ('3　看结果并下载','在“交易复核”先看可疑记录。查看图表与带标签效果，再下载完整 CSV。')]:
+        with st.container(border=True):
+            st.subheader(title);st.write(text)
+    with st.expander('CSV 到底应该长什么样？',expanded=True):
+        st.write('每行是一笔交易。必填列：V1 到 V28，以及 Amount。Time、Class 可选。Class=1 表示真实欺诈，Class=0 表示真实正常，它不是模型输入。')
+        st.caption('这些模型需要原始数据约定的匿名特征，只有姓名、卡号和金额的普通账单不能直接使用。不要用零值随意补齐缺失特征。')
+        try:
+            df,_=get_demo()
+            sample=df.head(5).drop(columns=['_source_row','Class'],errors='ignore')
+            st.download_button('下载可检测的示例 CSV（不含标签）',sample.to_csv(index=False).encode('utf-8-sig'),file_name='transactions_example.csv',mime='text/csv')
+        except Exception:
+            st.caption('本地示例数据尚未配置。')
+    with st.expander('什么是阈值？为什么不能把分数当概率？'):
+        st.write('分数达到阈值就会被标记。默认阈值由验证集选定，和当前上传批次的最大最小分数无关。降低阈值通常会增加告警，也可能增加误报。不同算法的分数刻度不同；本系统不将异常分数解释成欺诈概率。')
+    with st.expander('数据会上传到哪里？结果如何保存？'):
+        st.write('模型与数据在本机处理。检测结果留在当前浏览器会话；关闭或刷新会话后可能清空，请使用下载按钮保存。这里不会修改训练数据、模型包或正式实验结果，也不会自动写入历史业务数据库。')
+    with st.expander('没有可用模型或示例时怎么办？'):
+        st.write('确认项目 models/ 文件夹中存在本项目训练的可信模型包，并按 README 配置本地数据路径。不要加载来源不明的序列化模型。')

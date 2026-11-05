@@ -1,0 +1,120 @@
+"""Pure helpers for the guided detection UI; no training or database writes."""
+import csv
+import hashlib
+import io
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import features
+import predict
+
+
+MODEL_NAMES = {'lof': 'LOF · 局部离群因子', 'if': '孤立森林', 'iforest': '孤立森林',
+               'lr': '逻辑回归 · 监督参照'}
+
+
+def digest_bytes(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_transactions(raw):
+    if not raw or not raw.strip():
+        raise ValueError('文件为空。请上传包含交易记录的 CSV。')
+    try:
+        text = raw.decode('utf-8-sig')
+    except UnicodeDecodeError as exc:
+        raise ValueError('请将文件另存为 UTF-8 编码的 CSV 后上传。') from exc
+    headers = next(csv.reader(io.StringIO(text)), [])
+    if len(headers) != len(set(headers)):
+        raise ValueError('文件包含重复列名，请确保每个特征只出现一次。')
+    try:
+        df = pd.read_csv(io.StringIO(text))
+    except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+        raise ValueError('无法读取 CSV，请检查分隔符及每行的列数。') from exc
+    predict.check_columns(df)
+    for col in features.FEATURE_COLS + (['Class'] if 'Class' in df else []):
+        df[col] = pd.to_numeric(df[col])
+    # This is a source row ID, never a business transaction ID.
+    df['_source_row'] = np.arange(2, len(df) + 2)
+    return df
+
+
+def demo_transactions(path, time_boundary, limit=1000):
+    """First records after the training/validation window, without label sampling."""
+    parts, count = [], 0
+    with pd.read_csv(path, chunksize=30000) as reader:
+        for chunk in reader:
+            part = chunk.loc[chunk['Time'] > time_boundary]
+            if len(part):
+                part = part.iloc[:limit - count].copy()
+                part['_source_row'] = part.index + 2
+                parts.append(part)
+                count += len(part)
+            if count >= limit:
+                break
+    if not parts:
+        raise ValueError('本地数据中没有可用的演示记录，请改为上传 CSV。')
+    df = pd.concat(parts, ignore_index=True)
+    predict.check_columns(df)
+    return df
+
+
+def model_label(pkg):
+    return MODEL_NAMES.get(pkg['kind'], pkg['kind'].upper())
+
+
+def validate_package(pkg):
+    required = {'kind', 'model', 'scaler', 'threshold', 'feature_names', 'log_amount'}
+    if not required.issubset(pkg):
+        raise ValueError('模型包信息不完整，无法用于检测。')
+    if pkg['kind'] not in {'lof', 'if', 'iforest', 'lr'}:
+        raise ValueError('该模型尚未接入当前推理流程。')
+    if list(pkg['feature_names']) != features.FEATURE_COLS:
+        raise ValueError('模型特征协议不匹配，请使用当前 29 特征模型包。')
+    if not np.isfinite(pkg['threshold']):
+        raise ValueError('模型默认阈值不是有限数值。')
+
+
+def score_in_batches(df, pkg, batch_size=8192):
+    predict.check_columns(df)
+    validate_package(pkg)
+    return pd.concat([predict.score_dataframe(df.iloc[s:s + batch_size], pkg)
+                      for s in range(0, len(df), batch_size)], ignore_index=True)
+
+
+def threshold_result(base, tau):
+    if not np.isfinite(float(tau)):
+        raise ValueError('阈值必须是有限数值。')
+    return predict.apply_threshold(base, float(tau))
+
+
+def export_bytes(result, run_id, input_digest, model_digest):
+    out = result.copy()
+    out['input_row'] = out['_source_row'] if '_source_row' in out else np.arange(2, len(out) + 2)
+    out['run_id'] = run_id
+    out['input_sha256'] = input_digest
+    out['model_sha256'] = model_digest
+    cols = ['input_row', 'anomaly_score', 'is_suspicious', 'threshold', 'model_version',
+            'run_id', 'input_sha256', 'model_sha256']
+    cols += [c for c in ('Time', 'Amount', 'Class') if c in out]
+    return out[cols].to_csv(index=False).encode('utf-8-sig')
+
+
+def completed_runs(root):
+    """Identify existing evidence of completion, without upgrading it to all-model QA."""
+    done, incomplete = [], []
+    for path in sorted(Path(root).glob('*'), reverse=True):
+        if not path.is_dir():
+            continue
+        try:
+            meta = json.loads((path / 'manifest.json').read_text())
+            complete = (meta.get('consistency') == 'PASS'
+                        and bool(list((path / 'results').glob('*.csv')))
+                        and (path / 'summary.md').is_file())
+        except (OSError, ValueError):
+            complete = False
+        (done if complete else incomplete).append(path)
+    return done, incomplete
