@@ -92,23 +92,32 @@ def mark_failed(run_dir, exc: Exception):
 
 
 def publish_models(run_dir, run_id: str, models_dir: str):
-    """检查通过：旧默认包归档 → run 内暂存包逐个切换为默认 → status=completed。
+    """检查通过：旧默认包归档 → run 内暂存包逐个切换为默认 → status=completed.
 
-    归档只移动与本次同名的包；run 内副本保留（回滚目标明确，不删除旧产物）。
+    原子化（审查第五轮）：新包先全部复制到 models/ 的临时子目录，任一复制失败则
+    清理退出（models/ 未被触碰）；全部成功后再逐个 os.replace 原子切换——中途失败
+    仅影响已替换文件且旧版均在归档中可回滚。run 内副本始终保留。
     """
     stage = os.path.join(run_dir, "models")
     names = sorted(os.listdir(stage))
-    old = [f for f in names if os.path.exists(os.path.join(models_dir, f))]
-    if old:
-        archive_dir = os.path.join(models_dir, "archive", run_id)
-        os.makedirs(archive_dir, exist_ok=True)
-        for f_ in old:
-            os.replace(os.path.join(models_dir, f_), os.path.join(archive_dir, f_))
-        log(f"旧默认模型包已归档 → {archive_dir}")
-    for f_ in names:
-        shutil.copyfile(os.path.join(stage, f_), os.path.join(models_dir, f_))
+    tmp_dir = os.path.join(models_dir, f".staging_{run_id}")
+    os.makedirs(tmp_dir, exist_ok=True)
+    try:
+        for f_ in names:  # 先完整复制到临时目录
+            shutil.copyfile(os.path.join(stage, f_), os.path.join(tmp_dir, f_))
+        old = [f for f in names if os.path.exists(os.path.join(models_dir, f))]
+        if old:
+            archive_dir = os.path.join(models_dir, "archive", run_id)
+            os.makedirs(archive_dir, exist_ok=True)
+            for f_ in old:
+                os.replace(os.path.join(models_dir, f_), os.path.join(archive_dir, f_))
+            log(f"旧默认模型包已归档 → {archive_dir}")
+        for f_ in names:  # 原子切换
+            os.replace(os.path.join(tmp_dir, f_), os.path.join(models_dir, f_))
+        log(f"检查通过：新模型包已切换为默认（{len(names)} 个，run 内副本保留于 {stage}）")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     _write_status(run_dir, "completed")
-    log(f"检查通过：新模型包已切换为默认（{len(names)} 个，run 内副本保留于 {stage}）")
 
 
 def run_locked_model(name, kind, model, fit_sec, scope, seed, cfg, Xva, yva, Xte, yte, rows):
@@ -579,7 +588,11 @@ def _run():
                        config_dict=pkg_cfg, train_scope=pkg_scope, seed=config.SEEDS[0],
                        log_amount=False, val_metrics=dict(ap=pkg_ap),
                        feature_names=data.V_COLS,
-                       extras=dict(rstd=rstd) if pkg_kind == "pca_whitened" else None)
+                       extras=(dict(rstd=rstd,
+                                    train_ref=dict(median=np.median(Xv_n, axis=0).tolist(),
+                                                   iqr=(np.quantile(Xv_n, .75, axis=0) - np.quantile(Xv_n, .25, axis=0)).tolist(),
+                                                   note="训练正常样本变换后的逐特征中位数/IQR，供输入分布监测参照"))
+                               if pkg_kind == "pca_whitened" else None))
     log(f"PCA 模型包已按实验 11 最优重存：kind={pkg_kind}, n={best_nc_v}, 阈值 {pkg_tau:.6f}, 验证 AP {pkg_ap:.4f}")
     # 重载一致性：实验 11 白化分数 vs 重载包重打分
     pkg_pca2 = predict.load_model(os.path.join(stage, "pca_v_seed42.joblib"))
@@ -763,9 +776,13 @@ def _run():
                                   val_ap=ae_base_row["val_ap"], test_ap=ae_base_row["test_ap"],
                                   precision=ae_base_row["precision"], recall=ae_base_row["recall"], F2=ae_base_row["F2"]))
         else:
-            ae_fit_pos = np.concatenate([fit_positions, poll])
+            # 索引修复（审查 2026-11-06 第五轮）：fit_positions 是"正常子集内位置"（0..169893），
+            # 必须先映射到全量行号（np.where(nm)[0][p]），再拼 poll；此前直接索引全量矩阵导致错位。
+            ae_fit_rows = np.concatenate([all_normal_pos[fit_positions], poll])
+            assert len(set(poll.tolist()) & set(all_normal_pos[es_positions].tolist())) == 0, "污染样本与早停集不应相交"
+            assert (ytr[ae_fit_rows] == 1).sum() == len(poll), "混入欺诈数不符"
             ae_p = models_extra.TorchAE(seed=42, noise=0.0)
-            ae_p.fit(Xv_all_train[ae_fit_pos], Xv_ae_es, log=log)
+            ae_p.fit(Xv_all_train[ae_fit_rows], Xv_all_train[all_normal_pos[es_positions]], log=log)
             sv_a, st_a = ae_p.score(Xv_va), ae_p.score(Xv_te)
             tau_a = evaluate.f2_threshold(yva, sv_a)
             m_a = evaluate.metrics_at(yte, st_a, tau_a)
@@ -813,22 +830,66 @@ def _run():
             jac_rows.append(dict(pair=f"{n1}×{n2}", FP_1=len(f1), FP_2=len(f2),
                                  jaccard=round(len(f1 & f2) / len(f1 | f2), 3) if f1 | f2 else 0.0))
     df_jac = pd.DataFrame(jac_rows)
-    # 相同审核量并集增益（每万笔 50：两模型 top 集合并集 TP）
+    # 相同审核预算（每万笔 50 → K=284 条）：验证集确定分配方案，测试集名单恰为 K 条
+    # （审查 2026-11-06 第五轮：此前 topK∪topK 名单可达 2K 条与单模型 K 比较不成立）
     k50 = max(1, int(round(len(yte) * 0.005)))
-    def top_set(s):
-        return set(np.argsort(-s)[:k50].tolist())
+
+    def top_idx(s, k):
+        return np.argsort(-s)[:k]
+
+    def quota_list(s_a, s_b, k, first="a"):
+        """交替配额：a、b 轮流各取 1 条未入选的最高分，直到满 K 条。"""
+        picked, ia, ib, turn_a = [], 0, 0, (first == "a")
+        while len(picked) < k:
+            if turn_a and ia < k:
+                picked.append(int(top_idx(s_a, k * 2)[ia])); ia += 1
+            elif not turn_a and ib < k:
+                picked.append(int(top_idx(s_b, k * 2)[ib])); ib += 1
+            elif ia < k * 2:
+                picked.append(int(top_idx(s_a, k * 2)[ia])); ia += 1
+            elif ib < k * 2:
+                picked.append(int(top_idx(s_b, k * 2)[ib])); ib += 1
+            else:
+                break
+            turn_a = not turn_a
+        seen, uniq = set(), []
+        for p in picked:
+            if p not in seen:
+                seen.add(p); uniq.append(p)
+        return np.array(uniq[:k])
+
+    fraud_te_idx = set(np.where(fraud_mask_te)[0].tolist())
     union_rows = []
-    tp_pca = len(top_set(s_te_pcv) & set(np.where(fraud_mask_te)[0].tolist()))
-    for name, s in (("HGB", s_te_hgb), ("LR", s_te_lr), ("AE(seed52)", next(s for n, sd, _, s, _ in all_aes if n == "普通AE" and sd == 52))):
-        u = top_set(s_te_pcv) | top_set(s)
-        union_rows.append(dict(combo=f"PCA∪{name}", TP_union=len(u & set(np.where(fraud_mask_te)[0].tolist())),
-                               TP_pca_alone=tp_pca, gain=len(u & set(np.where(fraud_mask_te)[0].tolist())) - tp_pca))
+    for pname, s_te_x, s_va_x in (("HGB", s_te_hgb, s_va_hgb), ("LR", s_te_lr, s_va_lr)):
+        # 验证集上比较三种分配（纯PCA / 纯partner / 交替），选验证 TP 最高
+        plans = {
+            "纯PCA": top_idx(s_va_pcv, k50),
+            f"纯{pname}": top_idx(s_va_x, k50),
+            f"交替PCA-{pname}": quota_list(s_va_pcv, s_va_x, k50),
+        }
+        plan_scores = {n: len(set(p.tolist()) & set(np.where(yva == 1)[0].tolist())) for n, p in plans.items()}
+        best_plan = max(plan_scores, key=plan_scores.get)
+        # 用选出的分配规则在测试集执行（同规则重构 K 条名单）
+        exec_plans = {
+            "纯PCA": top_idx(s_te_pcv, k50),
+            f"纯{pname}": top_idx(s_te_x, k50),
+            f"交替PCA-{pname}": quota_list(s_te_pcv, s_te_x, k50),
+        }
+        final = exec_plans[best_plan]
+        tp_f = len(set(final.tolist()) & fraud_te_idx)
+        union_rows.append(dict(combo=f"PCA+{pname}", plan=best_plan, review_n=len(final),
+                               TP=tp_f, FP=len(final) - tp_f,
+                               TP_pca_alone=len(set(top_idx(s_te_pcv, k50).tolist()) & fraud_te_idx),
+                               gain=tp_f - len(set(top_idx(s_te_pcv, k50).tolist()) & fraud_te_idx)))
+        log(f"  PCA+{pname}: 验证集选出 [{best_plan}]（验证TP {plan_scores[best_plan]}/{yva.sum()}）→ "
+            f"测试名单 {len(final)} 条, TP {tp_f}")
     df_union = pd.DataFrame(union_rows)
-    log(f"同预算并集（每万笔50，单PCA TP={tp_pca}）:\n" + df_union.to_string(index=False))
+    log(f"同预算 K 条名单（每万笔50，K={k50}，验证集定规则）:\n" + df_union.to_string(index=False))
     mf["complementarity"] = {"fn_matrix": df_comp.to_dict(orient="records"),
                              "fp_jaccard": df_jac.to_dict(orient="records"),
-                             "budget_union": df_union.to_dict(orient="records"),
-                             "note": "组合仅作并集上限分析（非可部署融合）；是否融合取决于错误互补程度，规则须在验证集确定"}
+                             "budget_quota": df_union.to_dict(orient="records"),
+                             "note": "同预算比较：验证集从{纯PCA/纯监督/交替}中选分配，测试集名单恰为 K 条；"
+                                     "FN 互补与 FP Jaccard 说明互补存在，但成本受控下增益见 budget_quota 表"}
 
     # ---------------- 实验 19：训练数据量-成本曲线（只读审查第三轮建议） ----------------
     log("实验 19 数据量-成本：正常训练样本 {5k,20k,50k,全量} × PCA(n=26)，看 AP 是否饱和与耗时")

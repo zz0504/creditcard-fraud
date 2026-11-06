@@ -67,21 +67,33 @@ def model_label(pkg):
     return MODEL_NAMES.get(pkg['kind'], pkg['kind'].upper())
 
 
-def monitor_shift(df, pkg):
-    """输入分布监测：当前数据经模型缩放器变换后，逐特征均值/标准差偏离 0/1 的程度。
+def monitor_shift(df, pkg, min_batch=1000):
+    """输入分布监测：与模型包内保存的训练正常样本分位数参照比较。
 
+    RobustScaler 只保证中位数/IQR 缩放，不保证均值 0/标准差 1——因此参照必须用
+    训练样本的实际分位数（包内 train_ref：逐特征 median/iqr），而非假设 0/1。
+    判据：逐特征 |median_in − median_train| / IQR_train 的中位数 > 1.0。
+    批次小于 min_batch 不判定（样本太少时中位数波动属自然噪声）。
     仅作"与训练分布可能不一致"的复核提示——不认定欺诈、不触发重训。
-    返回 (提示文本 or None)。判据：|mean| 中位数 > 0.3 或 std 中位数偏离 1 超过 0.5。
     """
     try:
+        if len(df) < min_batch:
+            return None
+        ref = pkg.get('train_ref')
+        if not ref:
+            return None  # 旧包无训练参照时不假设 0/1，跳过监测
         import numpy as _np
         cols = list(pkg['feature_names'])
         X = predict.features.transform_contract(df, pkg['scaler'], cols, pkg.get('log_amount', True))
-        m_med = float(_np.median(_np.abs(X.mean(axis=0))))
-        s_med = float(_np.median(X.std(axis=0)))
-        if m_med > 0.3 or abs(s_med - 1.0) > 0.5:
-            return (f'提示：当前数据的特征分布与训练正常样本可能不一致（缩放后 |均值| 中位数 {m_med:.2f}、'
-                    f'标准差中位数 {s_med:.2f}，训练正常样本应接近 0/1）。结果需人工谨慎复核。')
+        med_tr = _np.asarray(ref['median'], dtype=float)
+        iqr_tr = _np.asarray(ref['iqr'], dtype=float)
+        iqr_tr[iqr_tr <= 0] = 1.0
+        shift = _np.abs(_np.median(X, axis=0) - med_tr) / iqr_tr
+        s_med = float(_np.median(shift))
+        s_max = float(_np.max(shift))
+        if s_med > 1.0:
+            return (f'提示：当前数据的特征分布与训练正常样本可能不一致（逐特征中位数偏移的中位数 '
+                    f'{s_med:.2f} 个训练 IQR，最大 {s_max:.2f}）。结果需人工谨慎复核。')
     except Exception:
         return None
     return None
