@@ -158,6 +158,17 @@ def rank_norm(s: np.ndarray) -> np.ndarray:
     return rankdata(s) / len(s)
 
 
+def frozen_percentile(queries: np.ndarray, calib_scores: np.ndarray) -> np.ndarray:
+    """冻结分位数映射（策划书 2026-11-05 §四方向二）。
+
+    用固定校准分布的分位函数把任意分数映射为百分位 [0,1]：逐笔独立、单调、
+    与查询批次的组成/顺序/规模无关——替代"按新批次重新排名"的线上不可用口径。
+    """
+    qs = np.sort(np.asarray(calib_scores, dtype=float))
+    out = np.searchsorted(qs, np.asarray(queries, dtype=float), side="right") / len(qs)
+    return np.clip(out, 0.0, 1.0)
+
+
 def run_fusion(name: str, components: dict, yva, yte, scope="fusion_rank_avg"):
     """实验 7：各组件验证/测试分数分别 rank 归一化后等权平均，验证集 F2 定阈值。
 
@@ -473,6 +484,53 @@ def _run():
     log(f"误报/漏报案例：FP top10 + FN {len(fn_cases)} 条（已写入 error_cases.csv）")
 
 
+    # ---------------- 实验 10：冻结校准融合（策划书 2026-11-05 §四方向二） ----------------
+    log("实验 10 冻结校准融合：训练期校准集建立分位映射（逐笔独立），验证集选权重")
+    # 校准集：训练正常样本固定抽 10k（预注册 seed=100）。
+    # 口径局限：IF-full 曾在全量训练正常样本上拟合，校准样本的 IF 分数分布偏低（见过训练数据），
+    # 映射对未见数据偏保守；该局限如实记录，不影响"冻结映射、逐笔独立"的机制结论。
+    calib_idx = train.subsample_normal_indices(ytr, 10_000, 100)
+    Xc = Xtr[calib_idx]
+    calib_scores = {
+        "IF-full": train.anomaly_score(m_if, Xc),
+        "LOF-20k": train.anomaly_score(m_lof, Xc),
+        "PCA(n=24,仅V)": None,  # PCA 用 V-only 缩放矩阵，单独计算
+    }
+    Xc_v = scaler_v.transform(train_df.loc[train_df.index[calib_idx], data.V_COLS].to_numpy(dtype=float))
+    calib_scores["PCA(n=24,仅V)"] = np.linalg.norm(
+        Xc_v - pca_v_model.inverse_transform(pca_v_model.transform(Xc_v)), axis=1)
+
+    # 冻结映射后的组件分数（验证/测试共享同一冻结校准分布 → 逐笔可独立评分）
+    f_va = {k: frozen_percentile(v, calib_scores[k]) for k, (v, _) in comp_us.items()}
+    f_te = {k: frozen_percentile(v, calib_scores[k]) for k, (_, v) in comp_us.items()}
+
+    # 预注册权重网格（验证集 AP 选择）：等权 与 PCA 加权两档
+    weight_grid = [("等权(1,1,1)", (1.0, 1.0, 1.0)), ("PCA×2(1,1,2)", (1.0, 1.0, 2.0))]
+    keys = list(comp_us.keys())
+    freeze_rows = []
+    for wname, ws in weight_grid:
+        s_va_fz = sum(w * f_va[k] for w, k in zip(ws, keys))
+        s_te_fz = sum(w * f_te[k] for w, k in zip(ws, keys))
+        tau_fz = evaluate.f2_threshold(yva, s_va_fz)
+        m_fz = evaluate.metrics_at(yte, s_te_fz, tau_fz)
+        freeze_rows.append(dict(model=f"冻结融合·{wname}", train_scope="frozen_calib_fusion",
+                                config=f"calib=10k(seed100)+w={ws}", seed=100,
+                                threshold=round(tau_fz, 6), val_ap=evaluate.ap(yva, s_va_fz),
+                                test_ap=evaluate.ap(yte, s_te_fz),
+                                test_trapz_pr_auc=evaluate.trapz_pr_auc(yte, s_te_fz),
+                                fit_sec=0.0, predict_sec_val=0.0, predict_sec_test=0.0,
+                                **{k: m_fz[k] for k in METRIC_KEYS}))
+        log(f"  冻结融合 {wname}: 验证 AP={freeze_rows[-1]['val_ap']:.4f}, 测试 AP={freeze_rows[-1]['test_ap']:.4f}, F2={m_fz['F2']:.4f}")
+    best_fz = max(freeze_rows, key=lambda r: r["val_ap"])
+    df_freeze = pd.DataFrame(freeze_rows + [dict(row_v, model="对照:PCA(n=24,仅V)")])
+    log("冻结融合 vs PCA 对照:\n" + df_freeze[["model", "val_ap", "test_ap", "precision", "recall", "F2", "alerts"]].to_string(index=False))
+    verdict = ("冻结融合优于 PCA（val_ap 与 test_ap 均更高）" if
+               (best_fz["val_ap"] > row_v["val_ap"] and best_fz["test_ap"] > row_v["test_ap"])
+               else "冻结融合不优于 PCA → 按停止条件保留为研究对照，不增加系统复杂度")
+    log(f"停止条件判定: {verdict}")
+    mf["frozen_fusion"] = {"rows": df_freeze.to_dict(orient="records"), "verdict": verdict,
+                           "calib_note": "校准集=训练正常样本 10k（seed=100 预注册）；IF-full 见过校准样本，其分位映射偏保守（如实记录）"}
+
     # ---------------- 一致性校验：逐条 vs 批量 ----------------
     pkg = predict.load_model(os.path.join(stage, "if_full_seed42.joblib"))
     sample = test_df.sample(200, random_state=0)
@@ -509,6 +567,7 @@ def _run():
     df_wilson.to_csv(os.path.join(res_dir, "wilson_intervals.csv"), index=False)
     df_segments.to_csv(os.path.join(res_dir, "time_segments.csv"), index=False)
     df_cases.to_csv(os.path.join(res_dir, "error_cases.csv"), index=False)
+    df_freeze.to_csv(os.path.join(res_dir, "frozen_fusion.csv"), index=False)
 
     mf["timing"]["total_sec"] = round(time.perf_counter() - t_start, 2)
     mf["algo_comparison"] = df_main[["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
@@ -595,6 +654,9 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
         df_segments.to_markdown(index=False), "",
         "### 误报/漏报案例",
         "主模型 PCA(n=24, 仅V)：FP top10 与 FN 漏报见 results/error_cases.csv（含 Time/Amount/分数）。", "",
+        "## 实验 10 冻结校准融合（分位映射逐笔独立；验证集选权重；不优于 PCA 则保留为对照）",
+        df_freeze[["model", "val_ap", "test_ap", "precision", "recall", "F2", "alerts"]].to_markdown(index=False), "",
+        f"停止条件判定: {verdict}", "",
         f"- 逐条 vs 批量评分一致性: {consistency}", "",
         "说明: 主实验 IF/LOF 仅用训练集正常样本拟合（半监督设定）；LR 为使用全部标签的监督参照，"
         "两者信息条件不同。AP=average_precision_score；trapz PR-AUC 为梯形积分，单独列示。",
