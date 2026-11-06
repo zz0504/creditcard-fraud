@@ -528,6 +528,8 @@ def _run():
                (best_fz["val_ap"] > row_v["val_ap"] and best_fz["test_ap"] > row_v["test_ap"])
                else "冻结融合不优于 PCA → 按停止条件保留为研究对照，不增加系统复杂度")
     log(f"停止条件判定: {verdict}")
+    # 口径警示（同 test AP 比较）：批次排名融合测试 AP 0.340 > 冻结融合 0.311——
+    # 冻结映射换来逐笔独立性，但排序质量相对按批排名口径下降；两者均远低于 PCA 0.695。
     mf["frozen_fusion"] = {"rows": df_freeze.to_dict(orient="records"), "verdict": verdict,
                            "calib_note": "校准集=训练正常样本 10k（seed=100 预注册）；IF-full 见过校准样本，其分位映射偏保守（如实记录）"}
 
@@ -539,15 +541,7 @@ def _run():
     max_diff = float(np.max(np.abs(batch_scores - single_scores)))
     consistency = "PASS" if max_diff == 0.0 else f"FAIL (max_diff={max_diff})"
     log(f"逐条与批量评分一致性: {consistency}")
-
-    # ---------------- 检查通过 → 切换默认模型并置 completed（方向四） ----------------
-    if consistency == "PASS" and pca_reload_ok == "PASS":
-        publish_models(run_dir, run_id, config.MODELS_DIR)
-        mf["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
-                        for f in pkg_names}
-    else:
-        raise RuntimeError(f"一致性检查未通过（逐条vs批量={consistency}；PCA重载={pca_reload_ok}），"
-                           "默认模型保持未切换")
+    # 发布（publish）在全部落盘之后执行，见 write_summary 之后。
 
     # ---------------- 图表 ----------------
     make_figures(fig_dir, yte, s_te_if, s_te_lof, s_te_lr, tau_if, df_thresholds)
@@ -577,8 +571,20 @@ def _run():
     write_summary(run_dir, d, df_main, df_ablation_train, df_ablation_amt, df_thresholds,
                   df_seeds, seed_summary, consistency, if_cfg, lof_nn, run_id,
                   df_pca, df_pca_v, best_nc, df_fusion, df_few, few_summary,
-                  df_wilson, df_segments)
-    log(f"全部结果、图表、manifest 与 summary 已写入 {run_dir}（status=completed）")
+                  df_wilson, df_segments, df_freeze, verdict)
+
+    # ---------------- 全部落盘完成 → 最后才发布默认模型（保护闭合） ----------------
+    # 发布置于 summary/manifest 之后：任何后续步骤失败时 run 标 failed，
+    # models/ 默认包绝不会来自一个 status=failed 的运行。
+    if consistency == "PASS" and pca_reload_ok == "PASS":
+        publish_models(run_dir, run_id, config.MODELS_DIR)
+        mf["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
+                        for f in pkg_names}
+        manifest_mod.save(mf, os.path.join(run_dir, "manifest.json"))
+    else:
+        raise RuntimeError(f"一致性检查未通过（逐条vs批量={consistency}；PCA重载={pca_reload_ok}），"
+                           "默认模型保持未切换")
+    log(f"全部结果、图表、manifest、summary 与默认模型发布均完成（status=completed）")
 
 
 def make_figures(fig_dir, yte, s_if, s_lof, s_lr, tau_if, df_th):
@@ -620,7 +626,7 @@ def make_figures(fig_dir, yte, s_if, s_lof, s_lr, tau_if, df_th):
 
 def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summary,
                   consistency, if_cfg, lof_nn, run_id, df_pca, df_pca_v, best_nc,
-                  df_fusion, df_few, few_summary, df_wilson, df_segments):
+                  df_fusion, df_few, few_summary, df_wilson, df_segments, df_freeze, fz_verdict):
     lines = [
         "# 实验汇总（真实运行输出，v1.1）", "",
         f"- run_id: `{run_id}`（完整 manifest 见 manifest.json）",
@@ -656,7 +662,7 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
         "主模型 PCA(n=24, 仅V)：FP top10 与 FN 漏报见 results/error_cases.csv（含 Time/Amount/分数）。", "",
         "## 实验 10 冻结校准融合（分位映射逐笔独立；验证集选权重；不优于 PCA 则保留为对照）",
         df_freeze[["model", "val_ap", "test_ap", "precision", "recall", "F2", "alerts"]].to_markdown(index=False), "",
-        f"停止条件判定: {verdict}", "",
+        f"停止条件判定: {fz_verdict}", "",
         f"- 逐条 vs 批量评分一致性: {consistency}", "",
         "说明: 主实验 IF/LOF 仅用训练集正常样本拟合（半监督设定）；LR 为使用全部标签的监督参照，"
         "两者信息条件不同。AP=average_precision_score；trapz PR-AUC 为梯形积分，单独列示。",
