@@ -24,6 +24,7 @@ v1.1（优化方案 §三.2 / §六）：
 
 import json
 import os
+import shutil
 import time
 
 import matplotlib
@@ -51,6 +52,63 @@ METRIC_KEYS = ["alerts", "TP", "FP", "FN", "TN", "precision", "recall", "F1", "F
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# ---------------- run 状态机（策划书 2026-11-05 §四方向四） ----------------
+# 模型包先写入本 run 目录；必要检查（一致性/重载）通过后才切换 models/ 默认模型。
+# 失败时默认模型保持原样，失败证据写入 status.json。
+
+_CURRENT_RUN_DIR: str | None = None  # 供 __main__ 层异常兜底使用
+
+
+def read_status(run_dir) -> dict:
+    path = os.path.join(run_dir, "status.json")
+    if not os.path.exists(path):
+        return dict(status="unknown")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_status(run_dir, status: str, error: str | None = None):
+    payload = dict(status=status, updated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    if error:
+        payload["error"] = error
+    with open(os.path.join(run_dir, "status.json"), "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def stage_models_dir(run_dir) -> str:
+    """run 开始：创建 run 内 models/ 暂存目录并标记 running。所有模型包先写这里。"""
+    stage = os.path.join(run_dir, "models")
+    os.makedirs(stage, exist_ok=True)
+    _write_status(run_dir, "running")
+    return stage
+
+
+def mark_failed(run_dir, exc: Exception):
+    """失败：保留失败证据；默认模型（models/）未被触碰，检测能力不受影响。"""
+    _write_status(run_dir, "failed", error=f"{type(exc).__name__}: {exc}")
+    log(f"实验失败（status=failed，默认模型未改动）：{type(exc).__name__}: {exc}")
+
+
+def publish_models(run_dir, run_id: str, models_dir: str):
+    """检查通过：旧默认包归档 → run 内暂存包逐个切换为默认 → status=completed。
+
+    归档只移动与本次同名的包；run 内副本保留（回滚目标明确，不删除旧产物）。
+    """
+    stage = os.path.join(run_dir, "models")
+    names = sorted(os.listdir(stage))
+    old = [f for f in names if os.path.exists(os.path.join(models_dir, f))]
+    if old:
+        archive_dir = os.path.join(models_dir, "archive", run_id)
+        os.makedirs(archive_dir, exist_ok=True)
+        for f_ in old:
+            os.replace(os.path.join(models_dir, f_), os.path.join(archive_dir, f_))
+        log(f"旧默认模型包已归档 → {archive_dir}")
+    for f_ in names:
+        shutil.copyfile(os.path.join(stage, f_), os.path.join(models_dir, f_))
+    _write_status(run_dir, "completed")
+    log(f"检查通过：新模型包已切换为默认（{len(names)} 个，run 内副本保留于 {stage}）")
 
 
 def run_locked_model(name, kind, model, fit_sec, scope, seed, cfg, Xva, yva, Xte, yte, rows):
@@ -138,6 +196,17 @@ def run_few_label_lr(Xtr, ytr, normal_mask, Xva, yva, Xte, yte, k, n_reps, seed)
 
 
 def main():
+    """入口：失败时标记 status=failed（保留证据）后重抛；成功路径由 publish 置 completed。"""
+    try:
+        _run()
+    except Exception as exc:
+        if _CURRENT_RUN_DIR:
+            mark_failed(_CURRENT_RUN_DIR, exc)
+        raise
+
+
+def _run():
+    global _CURRENT_RUN_DIR
     t_start = time.perf_counter()
     for d in (config.MODELS_DIR, config.RUNS_DIR):
         os.makedirs(d, exist_ok=True)
@@ -150,7 +219,9 @@ def main():
     fig_dir = os.path.join(run_dir, "figures")
     os.makedirs(res_dir, exist_ok=True)
     os.makedirs(fig_dir, exist_ok=True)
-    log(f"run_id: {run_id} → {run_dir}")
+    stage = stage_models_dir(run_dir)   # 方向四：status=running，模型包先入 run 目录
+    _CURRENT_RUN_DIR = run_dir
+    log(f"run_id: {run_id} → {run_dir}（status=running）")
 
     # ---------------- 数据 ----------------
     t0 = time.perf_counter()
@@ -202,36 +273,27 @@ def main():
     df_main = pd.DataFrame(rows)
     log("\n" + df_main.to_string(index=False))
 
-    # ---------------- 模型包：先归档旧版，再保存新版 ----------------
+    # ---------------- 模型包：写入本 run 暂存目录（方向四：检查通过前不动默认模型） ----------------
     pkg_names = ("if_full_seed42.joblib", "lof_20k_seed42.joblib", "lr_seed42.joblib",
                  "pca_v_seed42.joblib")
-    old = [f for f in pkg_names if os.path.exists(os.path.join(config.MODELS_DIR, f))]
-    if old:
-        archive_dir = os.path.join(config.MODELS_DIR, "archive", run_id)
-        os.makedirs(archive_dir, exist_ok=True)
-        for f_ in old:
-            os.replace(os.path.join(config.MODELS_DIR, f_), os.path.join(archive_dir, f_))
-        log(f"旧模型包已归档 → {archive_dir}")
 
-    train.save_package(os.path.join(config.MODELS_DIR, "if_full_seed42.joblib"),
+    train.save_package(os.path.join(stage, "if_full_seed42.joblib"),
                        model=m_if, scaler=scaler, kind="iforest", threshold=tau_if,
                        config_dict=dict(zip(("n_estimators", "max_samples"), if_cfg)),
                        train_scope="normals_only", seed=config.SEEDS[0], log_amount=True,
                        val_metrics=dict(ap=evaluate.ap(yva, s_va_if)), ref_indices=None)
-    train.save_package(os.path.join(config.MODELS_DIR, "lof_20k_seed42.joblib"),
+    train.save_package(os.path.join(stage, "lof_20k_seed42.joblib"),
                        model=m_lof, scaler=scaler, kind="lof", threshold=tau_lof,
                        config_dict=dict(n_neighbors=lof_nn), train_scope="normals_20k",
                        seed=config.SEEDS[0], log_amount=True,
                        val_metrics=dict(ap=evaluate.ap(yva, s_va_lof)), ref_indices=ref_idx)
-    train.save_package(os.path.join(config.MODELS_DIR, "lr_seed42.joblib"),
+    train.save_package(os.path.join(stage, "lr_seed42.joblib"),
                        model=m_lr, scaler=scaler, kind="lr", threshold=tau_lr,
                        config_dict=dict(class_weight="balanced"), train_scope="full_labeled",
                        seed=config.SEEDS[0], log_amount=True,
                        val_metrics=dict(ap=evaluate.ap(yva, s_va_lr)))
-    mf["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
-                    for f in pkg_names if f != "pca_v_seed42.joblib"}  # PCA 包在实验 6b 后保存并登记
     mf["thresholds"] = {"IF-full": tau_if, "LOF-20k": tau_lof, "LR": tau_lr}
-    log("模型包已保存至 models/（含缩放器、特征清单、阈值与版本信息；旧版已归档）")
+    log("模型包已写入本 run 的 models/ 暂存目录（一致性检查通过后才切换默认模型）")
 
     # ---------------- 实验 2：训练方式消融 ----------------
     log("实验 2 训练方式消融：正常样本 IF vs 混合样本 IF")
@@ -316,21 +378,19 @@ def main():
                  "selected_n_components": best_nc}
 
     # PCA(V-only) 模型包（策划书 2026-11-05 §四方向一：研究结果接入系统）
-    train.save_package(os.path.join(config.MODELS_DIR, "pca_v_seed42.joblib"),
+    train.save_package(os.path.join(stage, "pca_v_seed42.joblib"),
                        model=pca_v_model, scaler=scaler_v, kind="pca_recon",
                        threshold=tau_pca_v, config_dict=dict(n_components=best_nc),
                        train_scope="pca_recon_normals", seed=config.SEEDS[0],
                        log_amount=False, val_metrics=dict(ap=row_v["val_ap"]),
                        feature_names=data.V_COLS)
-    log(f"PCA(仅V) 模型包已保存至 models/pca_v_seed42.joblib（阈值 {tau_pca_v:.6f}，28 维特征契约）")
+    log(f"PCA(仅V) 模型包已写入暂存目录（阈值 {tau_pca_v:.6f}，28 维特征契约）")
     # 重载一致性：实验代码分数 vs 保存后重载推理分数
-    pkg_pca = predict.load_model(os.path.join(config.MODELS_DIR, "pca_v_seed42.joblib"))
+    pkg_pca = predict.load_model(os.path.join(stage, "pca_v_seed42.joblib"))
     reload_scores = predict.score_dataframe(test_df, pkg_pca)["anomaly_score"].to_numpy()
     pca_reload_diff = float(np.max(np.abs(reload_scores - s_te_pca_v)))
     pca_reload_ok = "PASS" if pca_reload_diff == 0.0 else f"FAIL (max_diff={pca_reload_diff})"
     log(f"PCA 模型包重载 vs 实验代码分数一致性: {pca_reload_ok}")
-    mf["models"]["pca_v_seed42.joblib"] = manifest_mod.sha256_file(
-        os.path.join(config.MODELS_DIR, "pca_v_seed42.joblib"))
     mf["thresholds"]["PCA(V-only)"] = tau_pca_v
     mf["pca"]["reload_consistency"] = pca_reload_ok
 
@@ -364,14 +424,71 @@ def main():
                        "summary": few_summary.to_dict(orient="records"),
                        "note": "预注册种子 1000..1004，不挑选效果好的一次；对照为全标签 LR（342 个欺诈）"}
 
+    # ---------------- 实验 9：评估协议增强（策划书 2026-11-05 §四方向三） ----------------
+    log("实验 9 评估协议增强：主表 Wilson 区间 + 分时间段稳定性 + 误报漏报案例")
+    # 9a. 主模型 precision/recall 的 Wilson 95% 区间（离散度提示，忽略时间相关）
+    wilson_rows = []
+    for _, r0 in df_main.iterrows():
+        p_lo, p_hi = evaluate.wilson_interval(int(r0["TP"]), int(r0["TP"] + r0["FP"]))
+        r_lo, r_hi = evaluate.wilson_interval(int(r0["TP"]), int(r0["TP"] + r0["FN"]))
+        wilson_rows.append(dict(model=r0["model"], precision=f'{r0["precision"]:.4f}',
+                                precision_ci95=f"[{p_lo:.3f}, {p_hi:.3f}]",
+                                recall=f'{r0["recall"]:.4f}', recall_ci95=f"[{r_lo:.3f}, {r_hi:.3f}]"))
+    df_wilson = pd.DataFrame(wilson_rows)
+    log("\n" + df_wilson.to_string(index=False))
+    log("口径: Wilson 区间仅反映计数离散（一条检出差异≈1/74≈1.35pp）；"
+        "测试集为时间序列数据，区间忽略时间相关，不作为无条件置信证据。")
+
+    # 9b. 分时间段稳定性（测试集按 Time 等宽 4 段；PCA(V) 与 LR 参照）
+    t_te = test_df["Time"].to_numpy(dtype=float)
+    segs = evaluate.time_segments(t_te, n_segments=4)
+    seg_rows = []
+    for name, s_te_x, tau_x in (("PCA(n=24,仅V)", s_te_pca_v, tau_pca_v), ("LR(监督参照)", s_te_lr, tau_lr)):
+        for i, (slo, shi) in enumerate(segs, 1):
+            mask = (t_te >= slo) & (t_te < shi)
+            yseg, sseg = yte[mask], s_te_x[mask]
+            m_seg = evaluate.metrics_at(yseg, sseg, tau_x)
+            seg_rows.append(dict(model=name, segment=i, time_range=f"[{slo:.0f},{shi:.0f})",
+                                 n=int(mask.sum()), n_fraud=int(yseg.sum()),
+                                 TP=m_seg["TP"], FP=m_seg["FP"], FN=m_seg["FN"],
+                                 precision=m_seg["precision"], recall=m_seg["recall"]))
+    df_segments = pd.DataFrame(seg_rows)
+    log("分时间段稳定性（固定阈值）:\n" + df_segments.to_string(index=False))
+    mf["eval_protocol"] = {
+        "wilson": df_wilson.to_dict(orient="records"),
+        "wilson_note": "计数离散提示区间，忽略时间相关；测试集欺诈 74 条，一条≈1.35pp",
+        "segments": df_segments.to_dict(orient="records"),
+    }
+
+    # 9c. 误报/漏报案例表（主模型 PCA(V)：FP top10 / FN 全部，含 Time/Amount/分数）
+    te_res = test_df[["Time", "Amount"]].copy()
+    te_res["score"] = s_te_pca_v
+    te_res["pred"] = s_te_pca_v >= tau_pca_v
+    fp_cases = te_res[(te_res["pred"]) & (yte == 0)].nlargest(10, "score")
+    fp_cases = fp_cases.assign(case="FP（误报）")
+    fn_cases = te_res[(~te_res["pred"]) & (yte == 1)].nlargest(10, "score")
+    fn_cases = fn_cases.assign(case="FN（漏报）")
+    df_cases = pd.concat([fp_cases, fn_cases], ignore_index=True)
+    log(f"误报/漏报案例：FP top10 + FN {len(fn_cases)} 条（已写入 error_cases.csv）")
+
+
     # ---------------- 一致性校验：逐条 vs 批量 ----------------
-    pkg = predict.load_model(os.path.join(config.MODELS_DIR, "if_full_seed42.joblib"))
+    pkg = predict.load_model(os.path.join(stage, "if_full_seed42.joblib"))
     sample = test_df.sample(200, random_state=0)
     batch_scores = predict.score_dataframe(sample, pkg)["anomaly_score"].to_numpy()
     single_scores = np.array([predict.score_single(r, pkg)["anomaly_score"] for _, r in sample.iterrows()])
     max_diff = float(np.max(np.abs(batch_scores - single_scores)))
     consistency = "PASS" if max_diff == 0.0 else f"FAIL (max_diff={max_diff})"
     log(f"逐条与批量评分一致性: {consistency}")
+
+    # ---------------- 检查通过 → 切换默认模型并置 completed（方向四） ----------------
+    if consistency == "PASS" and pca_reload_ok == "PASS":
+        publish_models(run_dir, run_id, config.MODELS_DIR)
+        mf["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
+                        for f in pkg_names}
+    else:
+        raise RuntimeError(f"一致性检查未通过（逐条vs批量={consistency}；PCA重载={pca_reload_ok}），"
+                           "默认模型保持未切换")
 
     # ---------------- 图表 ----------------
     make_figures(fig_dir, yte, s_te_if, s_te_lof, s_te_lr, tau_if, df_thresholds)
@@ -388,6 +505,9 @@ def main():
     df_fusion.to_csv(os.path.join(res_dir, "fusion.csv"), index=False)
     df_few.to_csv(os.path.join(res_dir, "few_label.csv"), index=False)
     few_summary.to_csv(os.path.join(res_dir, "few_label_summary.csv"), index=False)
+    df_wilson.to_csv(os.path.join(res_dir, "wilson_intervals.csv"), index=False)
+    df_segments.to_csv(os.path.join(res_dir, "time_segments.csv"), index=False)
+    df_cases.to_csv(os.path.join(res_dir, "error_cases.csv"), index=False)
 
     mf["timing"]["total_sec"] = round(time.perf_counter() - t_start, 2)
     mf["algo_comparison"] = df_main[["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
@@ -396,8 +516,9 @@ def main():
 
     write_summary(run_dir, d, df_main, df_ablation_train, df_ablation_amt, df_thresholds,
                   df_seeds, seed_summary, consistency, if_cfg, lof_nn, run_id,
-                  df_pca, df_pca_v, best_nc, df_fusion, df_few, few_summary)
-    log(f"全部结果、图表、manifest 与 summary 已写入 {run_dir}")
+                  df_pca, df_pca_v, best_nc, df_fusion, df_few, few_summary,
+                  df_wilson, df_segments)
+    log(f"全部结果、图表、manifest 与 summary 已写入 {run_dir}（status=completed）")
 
 
 def make_figures(fig_dir, yte, s_if, s_lof, s_lr, tau_if, df_th):
@@ -439,7 +560,7 @@ def make_figures(fig_dir, yte, s_if, s_lof, s_lr, tau_if, df_th):
 
 def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summary,
                   consistency, if_cfg, lof_nn, run_id, df_pca, df_pca_v, best_nc,
-                  df_fusion, df_few, few_summary):
+                  df_fusion, df_few, few_summary, df_wilson, df_segments):
     lines = [
         "# 实验汇总（真实运行输出，v1.1）", "",
         f"- run_id: `{run_id}`（完整 manifest 见 manifest.json）",
@@ -466,6 +587,13 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
         df_few.to_markdown(index=False), "",
         "### 少标签汇总（均值±波动）",
         few_summary.to_markdown(index=False), "",
+        "## 实验 9 评估协议增强（Wilson 区间 / 分时间段 / 误报漏报案例）",
+        "### Wilson 95% 区间（计数离散提示，忽略时间相关，不作为无条件置信证据）",
+        df_wilson.to_markdown(index=False), "",
+        "### 分时间段稳定性（测试集 Time 等宽 4 段，固定阈值）",
+        df_segments.to_markdown(index=False), "",
+        "### 误报/漏报案例",
+        "主模型 PCA(n=24, 仅V)：FP top10 与 FN 漏报见 results/error_cases.csv（含 Time/Amount/分数）。", "",
         f"- 逐条 vs 批量评分一致性: {consistency}", "",
         "说明: 主实验 IF/LOF 仅用训练集正常样本拟合（半监督设定）；LR 为使用全部标签的监督参照，"
         "两者信息条件不同。AP=average_precision_score；trapz PR-AUC 为梯形积分，单独列示。",

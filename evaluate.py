@@ -13,6 +13,8 @@ v1.1 修复（优化方案 §二.1 / §四.1）：
 - alert_rate_curve：报告实际告警数（Top-K 同分时会超额），标注为限额筛选视角。
 """
 
+import math
+
 import numpy as np
 from sklearn.metrics import average_precision_score, precision_recall_curve
 
@@ -145,3 +147,35 @@ def trapz_pr_auc(y, score) -> float:
     r, p = pr_curve_points(y, score)
     trapz = getattr(np, "trapezoid", None) or np.trapz
     return float(trapz(p[::-1], r[::-1]))
+
+
+# ---------------- 评估协议增强（策划书 2026-11-05 §四方向三） ----------------
+
+def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """二项比例的 Wilson 95% 区间（默认 z=1.96）。
+
+    用于 precision/recall 的离散度提示。口径注明：测试集为时间序列数据，
+    该区间忽略样本间时间相关，仅反映"一条检出差异≈1/n 的计数离散"，
+    不作为无条件置信证据。
+    """
+    if n <= 0:
+        return (0.0, 1.0)
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def time_segments(times, n_segments: int = 4) -> list[tuple[float, float]]:
+    """按时间等宽切段（左闭右开衔接，末段闭合），用于分时间段稳定性分析。"""
+    t = np.asarray(times, dtype=float)
+    if t.size == 0:
+        raise ValueError("时间为空数组")
+    lo, hi = float(t.min()), float(t.max())
+    if lo == hi:
+        return [(lo, hi)]
+    width = (hi - lo) / n_segments
+    segs = [(lo + i * width, lo + (i + 1) * width) for i in range(n_segments)]
+    segs[-1] = (segs[-1][0], hi + 1e-9)  # 末段闭合，覆盖最大值
+    return segs
