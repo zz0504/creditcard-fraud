@@ -40,7 +40,7 @@ streamlit run app.py
 python tests/test_correctness.py
 ```
 
-## 主要结果（run `20261106_154125_*` 系列，seed=42；数字各 run 逐位一致）
+## 主要结果（run `20261106_154242_557cef23`，seed=42，status=completed；历史 run 数字逐位一致）
 
 | 模型 | 验证集 AP | 测试集 AP | 精确率 | 召回率 | F2 | 告警数 |
 |---|---|---|---|---|---|---|
