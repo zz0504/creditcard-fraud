@@ -70,6 +70,11 @@ def score_dataframe(df: pd.DataFrame, pkg: dict, threshold: float | None = None)
     if pkg["kind"] == "pca_recon":
         m = pkg["model"]
         scores = np.linalg.norm(X - m.inverse_transform(m.transform(X)), axis=1)
+    elif pkg["kind"] == "pca_whitened":
+        import models_extra
+        if "rstd" not in pkg:
+            raise ValueError("白化 PCA 包缺少 rstd（各维残差标准差），无法评分")
+        scores = models_extra.whitened_resid_score(pkg["model"], X, np.asarray(pkg["rstd"], dtype=float))
     elif pkg["kind"] == "lr":
         scores = pkg["model"].predict_proba(X)[:, 1]
     else:

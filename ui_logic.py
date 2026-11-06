@@ -13,7 +13,8 @@ import predict
 
 
 MODEL_NAMES = {'lof': 'LOF · 局部离群因子', 'if': '孤立森林', 'iforest': '孤立森林',
-               'lr': '逻辑回归 · 监督参照', 'pca_recon': 'PCA 重构误差 · 仅V特征'}
+               'lr': '逻辑回归 · 监督参照', 'pca_recon': 'PCA 重构误差 · 仅V特征',
+               'pca_whitened': '白化残差 PCA · 仅V特征'}
 
 
 def digest_bytes(raw):
@@ -70,9 +71,9 @@ def validate_package(pkg):
     required = {'kind', 'model', 'scaler', 'threshold', 'feature_names', 'log_amount'}
     if not required.issubset(pkg):
         raise ValueError('模型包信息不完整，无法用于检测。')
-    if pkg['kind'] not in {'lof', 'if', 'iforest', 'lr', 'pca_recon'}:
+    if pkg['kind'] not in {'lof', 'if', 'iforest', 'lr', 'pca_recon', 'pca_whitened'}:
         raise ValueError('该模型尚未接入当前推理流程。')
-    allowed = [list(features.V_COLS)] if pkg['kind'] == 'pca_recon' else [list(features.FEATURE_COLS), list(features.V_COLS)]
+    allowed = [list(features.V_COLS)] if pkg['kind'] in ('pca_recon', 'pca_whitened') else [list(features.FEATURE_COLS), list(features.V_COLS)]
     if list(pkg['feature_names']) not in allowed:
         raise ValueError('模型特征协议不匹配：仅支持 29 特征（V1–V28+Amount）或仅 V1–V28 契约；'
                          '仅 V 特征 PCA 包必须声明 28 列契约。')

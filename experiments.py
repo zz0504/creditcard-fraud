@@ -533,6 +533,145 @@ def _run():
     mf["frozen_fusion"] = {"rows": df_freeze.to_dict(orient="records"), "verdict": verdict,
                            "calib_note": "校准集=训练正常样本 10k（seed=100 预注册）；IF-full 见过校准样本，其分位映射偏保守（如实记录）"}
 
+    # ---------------- 实验 11：PCA 深挖（只读审查 2026-11-06：独立选维 + 加权残差） ----------------
+    import models_extra
+
+    log("实验 11a V-only 独立选维：n_components ∈ {8,12,16,20,24,26}（此前 n=24 沿用 29 维实验的选择）")
+    pca_v_grid = []
+    for nc in (8, 12, 16, 20, 24, 26):
+        row_g, sv_g, st_g, tau_g, mdl_g = run_pca_baseline(Xv_n, Xv_va, Xv_te, yva, yte, nc,
+                                                           config.SEEDS[0], label=f"PCA-V(n={nc})")
+        pca_v_grid.append((row_g, sv_g, st_g, tau_g, mdl_g))
+        log(f"  PCA-V(n={nc}): 验证 AP={row_g['val_ap']:.4f}, 测试 AP={row_g['test_ap']:.4f}")
+    best_i = max(range(len(pca_v_grid)), key=lambda i: pca_v_grid[i][0]["val_ap"])
+    row_pcv, s_va_pcv, s_te_pcv, tau_pcv, pca_v_sel = pca_v_grid[best_i]
+    best_nc_v = int(row_pcv["config"].split("=")[1])
+    log(f"  → V-only 独立选出 n_components={best_nc_v}（验证 AP={row_pcv['val_ap']:.4f}）")
+    df_pca_v_grid = pd.DataFrame([r for r, *_ in pca_v_grid])
+
+    log("实验 11b 白化加权残差：按训练正常样本各维残差波动加权重构误差")
+    rstd = models_extra.fit_whitened_resid(pca_v_sel, Xv_n)
+    s_va_w = models_extra.whitened_resid_score(pca_v_sel, Xv_va, rstd)
+    s_te_w = models_extra.whitened_resid_score(pca_v_sel, Xv_te, rstd)
+    tau_w = evaluate.f2_threshold(yva, s_va_w)
+    m_w = evaluate.metrics_at(yte, s_te_w, tau_w)
+    row_w = dict(model=f"白化残差PCA(n={best_nc_v})", train_scope="pca_whitened_normals",
+                 config=f"n_components={best_nc_v}+whitened", seed=config.SEEDS[0],
+                 threshold=round(tau_w, 6), val_ap=evaluate.ap(yva, s_va_w),
+                 test_ap=evaluate.ap(yte, s_te_w), test_trapz_pr_auc=evaluate.trapz_pr_auc(yte, s_te_w),
+                 fit_sec=0.0, predict_sec_val=0.0, predict_sec_test=0.0,
+                 **{k: m_w[k] for k in METRIC_KEYS})
+    df_pca_deep = pd.DataFrame([dict(row_pcv, model=f"普通残差PCA(n={best_nc_v})"), row_w])
+    log("\n" + df_pca_deep[["model", "val_ap", "test_ap", "precision", "recall", "F2", "alerts"]].to_string(index=False))
+    mf["pca_deep"] = {"v_only_grid": df_pca_v_grid.to_dict(orient="records"),
+                      "selected_n_v": best_nc_v, "whitened": df_pca_deep.to_dict(orient="records")}
+
+    # PCA 包按实验 11 最优重存（白化验证 AP 0.7023 > 普通 0.6860 > 旧 n=24 的 0.6446）：
+    # kind=pca_whitened，n=26 独立选维，rstd 随包保存，替换 6b 阶段暂存的 n=24 版本。
+    if row_w["val_ap"] >= row_pcv["val_ap"]:
+        pkg_kind, pkg_model, pkg_tau = "pca_whitened", pca_v_sel, tau_w
+        pkg_cfg, pkg_scope, pkg_ap = dict(n_components=best_nc_v, resid="whitened"), "pca_whitened_normals", row_w["val_ap"]
+    else:
+        pkg_kind, pkg_model, pkg_tau = "pca_recon", pca_v_sel, tau_pcv
+        pkg_cfg, pkg_scope, pkg_ap = dict(n_components=best_nc_v), "pca_recon_normals", row_pcv["val_ap"]
+    train.save_package(os.path.join(stage, "pca_v_seed42.joblib"),
+                       model=pkg_model, scaler=scaler_v, kind=pkg_kind, threshold=pkg_tau,
+                       config_dict=pkg_cfg, train_scope=pkg_scope, seed=config.SEEDS[0],
+                       log_amount=False, val_metrics=dict(ap=pkg_ap),
+                       feature_names=data.V_COLS,
+                       extras=dict(rstd=rstd) if pkg_kind == "pca_whitened" else None)
+    log(f"PCA 模型包已按实验 11 最优重存：kind={pkg_kind}, n={best_nc_v}, 阈值 {pkg_tau:.6f}, 验证 AP {pkg_ap:.4f}")
+    # 重载一致性：实验 11 白化分数 vs 重载包重打分
+    pkg_pca2 = predict.load_model(os.path.join(stage, "pca_v_seed42.joblib"))
+    reload2 = predict.score_dataframe(test_df, pkg_pca2)["anomaly_score"].to_numpy()
+    ref_scores = s_te_w if pkg_kind == "pca_whitened" else s_te_pcv
+    d2 = float(np.max(np.abs(reload2 - ref_scores)))
+    pca_reload2 = "PASS" if d2 == 0.0 else f"FAIL (max_diff={d2})"
+    log(f"最终 PCA 包重载一致性: {pca_reload2}")
+    mf["pca"]["reload_consistency_final"] = pca_reload2
+    mf["thresholds"]["PCA(V-only)"] = pkg_tau
+
+    # ---------------- 实验 12：小型自编码器 AE（同协议公平比较） ----------------
+    log("实验 12 小型 AE：28→16→8→16→28，仅正常样本，早停集=训练期时间末尾 10% 正常样本")
+    normal_times = train_df.loc[normal_mask, "Time"].to_numpy()
+    order = np.argsort(normal_times, kind="stable")
+    n_es = max(1000, len(order) // 10)
+    es_positions = order[-n_es:]                     # 时间末尾正常样本（早停，不参与拟合）
+    fit_positions = order[:-n_es]
+    Xv_ae_fit, Xv_ae_es = Xv_n[fit_positions], Xv_n[es_positions]
+    log(f"  AE 拟合 {len(fit_positions):,} 条 / 早停 {len(es_positions):,} 条（时间末尾预留）")
+    ae_rows = []
+    best_ae = None
+    for ae_name, noise in (("普通AE", 0.0), ("去噪AE", 0.1)):
+        for seed in config.SEEDS:
+            ae = models_extra.TorchAE(seed=seed, noise=noise)
+            ae.fit(Xv_ae_fit, Xv_ae_es, log=log)
+            s_va_ae, s_te_ae = ae.score(Xv_va), ae.score(Xv_te)
+            tau_ae = evaluate.f2_threshold(yva, s_va_ae)
+            m_ae = evaluate.metrics_at(yte, s_te_ae, tau_ae)
+            ae_rows.append(dict(model=ae_name, seed=seed, best_epoch=ae.best_epoch,
+                                val_ap=evaluate.ap(yva, s_va_ae), test_ap=evaluate.ap(yte, s_te_ae),
+                                threshold=round(tau_ae, 6), fit_sec=ae.fit_sec,
+                                **{k: m_ae[k] for k in ("alerts", "TP", "FP", "recall", "precision", "F2")}))
+            if best_ae is None or ae_rows[-1]["val_ap"] > best_ae[0]:
+                best_ae = (ae_rows[-1]["val_ap"], ae_name, seed, s_va_ae, s_te_ae, tau_ae, ae)
+        r_seed = [r for r in ae_rows if r["model"] == ae_name]
+        log(f"  {ae_name}: 验证 AP 均值 {np.mean([r['val_ap'] for r in r_seed]):.4f}"
+            f"±{np.std([r['val_ap'] for r in r_seed]):.4f}，测试 AP 均值 {np.mean([r['test_ap'] for r in r_seed]):.4f}"
+            f"±{np.std([r['test_ap'] for r in r_seed]):.4f}")
+    df_ae = pd.DataFrame(ae_rows)
+    log("\n" + df_ae.to_string(index=False))
+    _, best_ae_name, best_ae_seed, s_va_ae_best, s_te_ae_best, tau_ae_best, ae_best_model = best_ae
+    ae_vs_pca = ("AE 稳定优于 PCA（各种子测试 AP 均高于 PCA）" if
+                 all(r["test_ap"] > row_pcv["test_ap"] for r in ae_rows)
+                 else "AE 未稳定优于 PCA → 保留为非线性重构对照")
+    log(f"  判定: {ae_vs_pca}")
+    mf["ae"] = {"rows": df_ae.to_dict(orient="records"), "verdict": ae_vs_pca,
+                "note": "早停集=训练期时间末尾 10% 正常样本（非验证集）；噪声 σ=0.1 仅去噪版"}
+
+    # ---------------- 实验 13：HGB 监督对照（与 LR 同信息条件） ----------------
+    log("实验 13 HGB 监督对照：完整训练集+标签，预注册网格 {(300,0.1),(400,0.05)} 验证集选型")
+    hgb_rows = []
+    best_hgb = None
+    for mi, lr_ in ((300, 0.1), (400, 0.05)):
+        t0 = time.perf_counter()
+        m_hgb = models_extra.make_hgb(mi, lr_, config.SEEDS[0]).fit(Xtr, ytr)
+        fit_s = time.perf_counter() - t0
+        s_va_h = m_hgb.predict_proba(Xva)[:, 1]
+        s_te_h = m_hgb.predict_proba(Xte)[:, 1]
+        tau_h = evaluate.f2_threshold(yva, s_va_h)
+        m_h = evaluate.metrics_at(yte, s_te_h, tau_h)
+        hgb_rows.append(dict(model=f"HGB({mi},{lr_})", fit_sec=round(fit_s, 2),
+                             val_ap=evaluate.ap(yva, s_va_h), test_ap=evaluate.ap(yte, s_te_h),
+                             threshold=round(tau_h, 6),
+                             **{k: m_h[k] for k in ("alerts", "TP", "FP", "recall", "precision", "F2")}))
+        if best_hgb is None or hgb_rows[-1]["val_ap"] > best_hgb[0]:
+            best_hgb = (hgb_rows[-1]["val_ap"], s_va_h, s_te_h, tau_h, m_hgb)
+        log(f"  HGB(max_iter={mi}, lr={lr_}): 验证 AP={hgb_rows[-1]['val_ap']:.4f}, 测试 AP={hgb_rows[-1]['test_ap']:.4f}")
+    df_hgb = pd.DataFrame(hgb_rows)
+    _, s_va_hgb, s_te_hgb, tau_hgb, _ = best_hgb
+    mf["hgb"] = {"rows": df_hgb.to_dict(orient="records"),
+                 "note": "与 LR 相同训练标签与评估方式；非异常检测，属监督参照"}
+
+    # ---------------- 实验 14：相同审核预算对照（每万笔前 N 笔的召回） ----------------
+    log("实验 14 审核预算对照：限额筛选视角（每万笔前 50/100 笔，同分可超额）")
+    budget_models = {
+        "PCA-V(独立选维)": s_te_pcv, "白化残差PCA": s_te_w, f"AE({best_ae_name},seed{best_ae_seed})": s_te_ae_best,
+        "HGB(监督)": s_te_hgb, "LR(监督参照)": s_te_lr, "LOF-20k": s_te_lof,
+    }
+    budget_rows = []
+    for name, s in budget_models.items():
+        for rate in (0.005, 0.01):
+            k = max(1, int(round(len(yte) * rate)))
+            tau_b = float(np.sort(s)[::-1][min(k - 1, len(s) - 1)])
+            mb = evaluate.metrics_at(yte, s, tau_b)
+            budget_rows.append(dict(model=name, per_10k=round(rate * 10000), actual_alerts=mb["alerts"],
+                                    TP=mb["TP"], recall=mb["recall"], precision=mb["precision"]))
+    df_budget = pd.DataFrame(budget_rows)
+    log("\n" + df_budget.to_string(index=False))
+    mf["review_budget"] = {"rows": df_budget.to_dict(orient="records"),
+                           "note": "限额筛选视角：固定审核量比较召回，与验证集 F2 阈值口径分开陈述"}
+
     # ---------------- 一致性校验：逐条 vs 批量 ----------------
     pkg = predict.load_model(os.path.join(stage, "if_full_seed42.joblib"))
     sample = test_df.sample(200, random_state=0)
@@ -562,6 +701,11 @@ def _run():
     df_segments.to_csv(os.path.join(res_dir, "time_segments.csv"), index=False)
     df_cases.to_csv(os.path.join(res_dir, "error_cases.csv"), index=False)
     df_freeze.to_csv(os.path.join(res_dir, "frozen_fusion.csv"), index=False)
+    df_pca_v_grid.to_csv(os.path.join(res_dir, "pca_v_dim_grid.csv"), index=False)
+    df_pca_deep.to_csv(os.path.join(res_dir, "pca_whitened.csv"), index=False)
+    df_ae.to_csv(os.path.join(res_dir, "ae_seeds.csv"), index=False)
+    df_hgb.to_csv(os.path.join(res_dir, "hgb.csv"), index=False)
+    df_budget.to_csv(os.path.join(res_dir, "review_budget.csv"), index=False)
 
     mf["timing"]["total_sec"] = round(time.perf_counter() - t_start, 2)
     mf["algo_comparison"] = df_main[["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
@@ -571,12 +715,13 @@ def _run():
     write_summary(run_dir, d, df_main, df_ablation_train, df_ablation_amt, df_thresholds,
                   df_seeds, seed_summary, consistency, if_cfg, lof_nn, run_id,
                   df_pca, df_pca_v, best_nc, df_fusion, df_few, few_summary,
-                  df_wilson, df_segments, df_freeze, verdict)
+                  df_wilson, df_segments, df_freeze, verdict,
+                  df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v)
 
     # ---------------- 全部落盘完成 → 最后才发布默认模型（保护闭合） ----------------
     # 发布置于 summary/manifest 之后：任何后续步骤失败时 run 标 failed，
     # models/ 默认包绝不会来自一个 status=failed 的运行。
-    if consistency == "PASS" and pca_reload_ok == "PASS":
+    if consistency == "PASS" and pca_reload_ok == "PASS" and pca_reload2 == "PASS":
         publish_models(run_dir, run_id, config.MODELS_DIR)
         mf["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
                         for f in pkg_names}
@@ -626,7 +771,8 @@ def make_figures(fig_dir, yte, s_if, s_lof, s_lr, tau_if, df_th):
 
 def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summary,
                   consistency, if_cfg, lof_nn, run_id, df_pca, df_pca_v, best_nc,
-                  df_fusion, df_few, few_summary, df_wilson, df_segments, df_freeze, fz_verdict):
+                  df_fusion, df_few, few_summary, df_wilson, df_segments, df_freeze, fz_verdict,
+                  df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v):
     lines = [
         "# 实验汇总（真实运行输出，v1.1）", "",
         f"- run_id: `{run_id}`（完整 manifest 见 manifest.json）",
@@ -663,6 +809,17 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
         "## 实验 10 冻结校准融合（分位映射逐笔独立；验证集选权重；不优于 PCA 则保留为对照）",
         df_freeze[["model", "val_ap", "test_ap", "precision", "recall", "F2", "alerts"]].to_markdown(index=False), "",
         f"停止条件判定: {fz_verdict}", "",
+        "## 实验 11 PCA 深挖（V-only 独立选维 + 白化加权残差）",
+        f"独立选维（验证集 AP）选出 n={best_nc_v}（网格 {8,12,16,20,24,26} 见 results/pca_v_dim_grid.csv；"
+        f"此前 n={best_nc} 沿用 29 维实验的选择）。普通 vs 白化残差：", "",
+        df_pca_deep[["model", "val_ap", "test_ap", "precision", "recall", "F2", "alerts"]].to_markdown(index=False), "",
+        "## 实验 12 小型自编码器（28→16→8→16→28，早停=训练期末尾正常样本）",
+        df_ae.to_markdown(index=False), "",
+        f"判定: {ae_vs_pca}", "",
+        "## 实验 13 HGB 监督对照（与 LR 同信息条件）",
+        df_hgb.to_markdown(index=False), "",
+        "## 实验 14 审核预算对照（每万笔前 50/100 笔，限额筛选视角，同分可超额）",
+        df_budget.to_markdown(index=False), "",
         f"- 逐条 vs 批量评分一致性: {consistency}", "",
         "说明: 主实验 IF/LOF 仅用训练集正常样本拟合（半监督设定）；LR 为使用全部标签的监督参照，"
         "两者信息条件不同。AP=average_precision_score；trapz PR-AUC 为梯形积分，单独列示。",
