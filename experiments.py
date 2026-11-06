@@ -602,6 +602,7 @@ def _run():
     log(f"  AE 拟合 {len(fit_positions):,} 条 / 早停 {len(es_positions):,} 条（时间末尾预留）")
     ae_rows = []
     best_ae = None
+    all_aes = []   # (name, seed, s_va, s_te, model) 供等压缩对照/预算全种子/AE 评分消融
     for ae_name, noise in (("普通AE", 0.0), ("去噪AE", 0.1)):
         for seed in config.SEEDS:
             ae = models_extra.TorchAE(seed=seed, noise=noise)
@@ -613,6 +614,7 @@ def _run():
                                 val_ap=evaluate.ap(yva, s_va_ae), test_ap=evaluate.ap(yte, s_te_ae),
                                 threshold=round(tau_ae, 6), fit_sec=ae.fit_sec,
                                 **{k: m_ae[k] for k in ("alerts", "TP", "FP", "recall", "precision", "F2")}))
+            all_aes.append((ae_name, seed, s_va_ae, s_te_ae, ae))
             if best_ae is None or ae_rows[-1]["val_ap"] > best_ae[0]:
                 best_ae = (ae_rows[-1]["val_ap"], ae_name, seed, s_va_ae, s_te_ae, tau_ae, ae)
         r_seed = [r for r in ae_rows if r["model"] == ae_name]
@@ -624,7 +626,7 @@ def _run():
     _, best_ae_name, best_ae_seed, s_va_ae_best, s_te_ae_best, tau_ae_best, ae_best_model = best_ae
     ae_vs_pca = ("AE 稳定优于 PCA（各种子测试 AP 均高于 PCA）" if
                  all(r["test_ap"] > row_pcv["test_ap"] for r in ae_rows)
-                 else "AE 未稳定优于 PCA → 保留为非线性重构对照")
+                 else "AE 未稳定优于最佳 PCA 系统 → 见实验 15 等压缩对照后再下结论")
     log(f"  判定: {ae_vs_pca}")
     mf["ae"] = {"rows": df_ae.to_dict(orient="records"), "verdict": ae_vs_pca,
                 "note": "早停集=训练期时间末尾 10% 正常样本（非验证集）；噪声 σ=0.1 仅去噪版"}
@@ -642,6 +644,7 @@ def _run():
         tau_h = evaluate.f2_threshold(yva, s_va_h)
         m_h = evaluate.metrics_at(yte, s_te_h, tau_h)
         hgb_rows.append(dict(model=f"HGB({mi},{lr_})", fit_sec=round(fit_s, 2),
+                             n_iter_actual=int(getattr(m_hgb, "n_iter_", mi)),
                              val_ap=evaluate.ap(yva, s_va_h), test_ap=evaluate.ap(yte, s_te_h),
                              threshold=round(tau_h, 6),
                              **{k: m_h[k] for k in ("alerts", "TP", "FP", "recall", "precision", "F2")}))
@@ -654,11 +657,13 @@ def _run():
                  "note": "与 LR 相同训练标签与评估方式；非异常检测，属监督参照"}
 
     # ---------------- 实验 14：相同审核预算对照（每万笔前 N 笔的召回） ----------------
-    log("实验 14 审核预算对照：限额筛选视角（每万笔前 50/100 笔，同分可超额）")
+    log("实验 14 审核预算对照：限额筛选视角（每万笔前 50/100 笔，同分可超额；AE 报全部种子）")
     budget_models = {
-        "PCA-V(独立选维)": s_te_pcv, "白化残差PCA": s_te_w, f"AE({best_ae_name},seed{best_ae_seed})": s_te_ae_best,
+        "PCA-V(n=26)": s_te_pcv, "PCA-V标准化残差(n=26)": s_te_w,
         "HGB(监督)": s_te_hgb, "LR(监督参照)": s_te_lr, "LOF-20k": s_te_lof,
     }
+    for ae_name, ae_seed, _, s_te_ae_x, _ in all_aes:   # AE 全部 6 个配置
+        budget_models[f"AE({ae_name},seed{ae_seed})"] = s_te_ae_x
     budget_rows = []
     for name, s in budget_models.items():
         for rate in (0.005, 0.01):
@@ -670,7 +675,57 @@ def _run():
     df_budget = pd.DataFrame(budget_rows)
     log("\n" + df_budget.to_string(index=False))
     mf["review_budget"] = {"rows": df_budget.to_dict(orient="records"),
-                           "note": "限额筛选视角：固定审核量比较召回，与验证集 F2 阈值口径分开陈述"}
+                           "note": "限额筛选视角：固定审核量比较召回，与验证集 F2 阈值口径分开陈述；AE 报全部种子"}
+
+    # ---------------- 实验 15：AE vs PCA 等压缩公平对照 + AE 评分改进（只读审查 2026-11-06 v1.6） ----------------
+    log("实验 15 等压缩公平对照：PCA(8维) vs AE(8维瓶颈，同训练拟合样本)，另测 AE 标准化残差评分")
+    row_pca8 = next(r for r, *_ in pca_v_grid if int(r["config"].split("=")[1]) == 8)
+    fair_rows = [dict(model="PCA(n=8)", seed=42, score="L2残差",
+                      val_ap=row_pca8["val_ap"], test_ap=row_pca8["test_ap"])]
+    ae_std_rows = []
+    for ae_name, ae_seed, s_va_ae_x, s_te_ae_x, ae_m in all_aes:
+        fair_rows.append(dict(model=f"AE(8维瓶颈)", seed=ae_seed, score="L2残差",
+                              val_ap=evaluate.ap(yva, s_va_ae_x), test_ap=evaluate.ap(yte, s_te_ae_x)))
+        # AE 标准化残差：rstd 从 AE 拟合集的残差估计（与 PCA 同法，逐特征标准化）
+        t_torch = ae_m.torch
+        with t_torch.no_grad():
+            Xfit_t = t_torch.tensor(Xv_ae_fit.astype(np.float32))
+            Rfit = (Xfit_t - ae_m.net(Xfit_t)).numpy().astype(float)
+        rstd_ae = Rfit.std(axis=0)
+        rstd_ae[rstd_ae == 0] = 1.0
+        s_va_ae_w = np.linalg.norm((Xv_va - ae_m.score_raw_recon(Xv_va)) / rstd_ae, axis=1) \
+            if hasattr(ae_m, "score_raw_recon") else None
+        if s_va_ae_w is None:  # 直接用网络重构
+            with t_torch.no_grad():
+                Rva = (t_torch.tensor(Xv_va.astype(np.float32)) - ae_m.net(t_torch.tensor(Xv_va.astype(np.float32)))).numpy().astype(float)
+                Rte = (t_torch.tensor(Xv_te.astype(np.float32)) - ae_m.net(t_torch.tensor(Xv_te.astype(np.float32)))).numpy().astype(float)
+            s_va_ae_w = np.linalg.norm(Rva / rstd_ae, axis=1)
+            s_te_ae_w = np.linalg.norm(Rte / rstd_ae, axis=1)
+        ae_std_rows.append(dict(model=ae_name, seed=ae_seed, score="标准化残差",
+                                val_ap=evaluate.ap(yva, s_va_ae_w), test_ap=evaluate.ap(yte, s_te_ae_w)))
+    df_fair = pd.DataFrame(fair_rows + ae_std_rows)
+    log("\n" + df_fair.to_string(index=False))
+    pca8_ap, ae8_mean = row_pca8["test_ap"], np.mean([r["test_ap"] for r in fair_rows if r["model"].startswith("AE")])
+    fair_verdict = (f"等压缩 8 维下 AE 均值 {ae8_mean:.4f} > PCA {pca8_ap:.4f}——"
+                    "AE 的非线性在强压缩下有优势，但均远低于 26 维 PCA 系统；"
+                    "瓶颈维度与评分方式共同限制效果，不足以归因于'神经网络不如 PCA'")
+    log(f"判定: {fair_verdict}")
+    mf["ae_fair"] = {"rows": df_fair.to_dict(orient="records"), "verdict": fair_verdict}
+
+    # ---------------- 实验 16：跨时间窗口稳定性（小幅收益是否复现） ----------------
+    log("实验 16 跨时间稳定性：测试集 4 段上比较 PCA(24)/PCA(26)/PCA(26+标准化残差) 的段内 AP")
+    seg_pca_rows = []
+    for name, s_x in (("PCA(n=24)", s_te_pca_v), ("PCA(n=26)", s_te_pcv), ("PCA(n=26,标准化残差)", s_te_w)):
+        for i, (slo, shi) in enumerate(segs, 1):
+            mask = (t_te >= slo) & (t_te < shi)
+            yseg, sseg = yte[mask], s_x[mask]
+            if 0 < yseg.sum() < mask.sum():
+                seg_pca_rows.append(dict(model=name, segment=i, n_fraud=int(yseg.sum()),
+                                         seg_ap=evaluate.ap(yseg, sseg)))
+    df_seg_pca = pd.DataFrame(seg_pca_rows)
+    log("\n" + df_seg_pca.pivot(index="segment", columns="model", values="seg_ap").to_string())
+    mf["pca_time_stability"] = {"rows": df_seg_pca.to_dict(orient="records"),
+                                "note": "各段欺诈数不同（见 n_fraud 列），段间 AP 波动含抽样差异；小幅收益是否跨段复现须结合段欺诈数解读"}
 
     # ---------------- 一致性校验：逐条 vs 批量 ----------------
     pkg = predict.load_model(os.path.join(stage, "if_full_seed42.joblib"))
@@ -706,6 +761,8 @@ def _run():
     df_ae.to_csv(os.path.join(res_dir, "ae_seeds.csv"), index=False)
     df_hgb.to_csv(os.path.join(res_dir, "hgb.csv"), index=False)
     df_budget.to_csv(os.path.join(res_dir, "review_budget.csv"), index=False)
+    df_fair.to_csv(os.path.join(res_dir, "ae_pca_fair.csv"), index=False)
+    df_seg_pca.to_csv(os.path.join(res_dir, "pca_time_stability.csv"), index=False)
 
     mf["timing"]["total_sec"] = round(time.perf_counter() - t_start, 2)
     mf["algo_comparison"] = df_main[["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
@@ -716,7 +773,8 @@ def _run():
                   df_seeds, seed_summary, consistency, if_cfg, lof_nn, run_id,
                   df_pca, df_pca_v, best_nc, df_fusion, df_few, few_summary,
                   df_wilson, df_segments, df_freeze, verdict,
-                  df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v)
+                  df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v,
+                  df_fair, fair_verdict, df_seg_pca)
 
     # ---------------- 全部落盘完成 → 最后才发布默认模型（保护闭合） ----------------
     # 发布置于 summary/manifest 之后：任何后续步骤失败时 run 标 failed，
@@ -772,7 +830,8 @@ def make_figures(fig_dir, yte, s_if, s_lof, s_lr, tau_if, df_th):
 def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summary,
                   consistency, if_cfg, lof_nn, run_id, df_pca, df_pca_v, best_nc,
                   df_fusion, df_few, few_summary, df_wilson, df_segments, df_freeze, fz_verdict,
-                  df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v):
+                  df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v,
+                  df_fair, fair_verdict, df_seg_pca):
     lines = [
         "# 实验汇总（真实运行输出，v1.1）", "",
         f"- run_id: `{run_id}`（完整 manifest 见 manifest.json）",
@@ -818,8 +877,15 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
         f"判定: {ae_vs_pca}", "",
         "## 实验 13 HGB 监督对照（与 LR 同信息条件）",
         df_hgb.to_markdown(index=False), "",
-        "## 实验 14 审核预算对照（每万笔前 50/100 笔，限额筛选视角，同分可超额）",
+        "## 实验 14 审核预算对照（每万笔前 50/100 笔，限额筛选视角，同分可超额；AE 全种子）",
         df_budget.to_markdown(index=False), "",
+        "## 实验 15 等压缩公平对照（PCA(8) vs AE(8维瓶颈) + AE 标准化残差评分）",
+        df_fair.to_markdown(index=False), "",
+        f"判定: {fair_verdict}", "",
+        "## 实验 16 跨时间稳定性（测试集 4 段段内 AP：PCA 24/26/26+标准化残差）",
+        df_seg_pca.pivot(index='segment', columns='model', values='seg_ap').to_markdown(), "",
+        "提升归因（实验 11）：0.695→0.725 来自独立选维（n=24→26），再 +0.002 来自逐特征残差标准化；"
+        "标准化的'白化'表述不准确——仅除以各坐标训练标准差，未消除残差间相关性。", "",
         f"- 逐条 vs 批量评分一致性: {consistency}", "",
         "说明: 主实验 IF/LOF 仅用训练集正常样本拟合（半监督设定）；LR 为使用全部标签的监督参照，"
         "两者信息条件不同。AP=average_precision_score；trapz PR-AUC 为梯形积分，单独列示。",

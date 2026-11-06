@@ -33,7 +33,7 @@ def sha256_file(path: str) -> str:
 def _source_digests(base_dir: str) -> dict[str, str]:
     out = {}
     for name in ("config.py", "data.py", "features.py", "train.py",
-                 "evaluate.py", "predict.py", "experiments.py", "app.py"):
+                 "evaluate.py", "predict.py", "models_extra.py", "experiments.py", "app.py"):
         p = os.path.join(base_dir, name)
         if os.path.exists(p):
             out[name] = sha256_file(p)
@@ -42,7 +42,7 @@ def _source_digests(base_dir: str) -> dict[str, str]:
 
 def _runtime_deps() -> dict[str, str]:
     out = {}
-    for p in ("scikit-learn", "numpy", "pandas", "joblib", "scipy", "matplotlib"):
+    for p in ("scikit-learn", "numpy", "pandas", "joblib", "scipy", "matplotlib", "torch"):
         try:
             out[p] = importlib.metadata.version(p)
         except importlib.metadata.PackageNotFoundError:
