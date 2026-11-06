@@ -727,6 +727,109 @@ def _run():
     mf["pca_time_stability"] = {"rows": df_seg_pca.to_dict(orient="records"),
                                 "note": "各段欺诈数不同（见 n_fraud 列），段间 AP 波动含抽样差异；小幅收益是否跨段复现须结合段欺诈数解读"}
 
+    # ---------------- 实验 17：训练污染鲁棒性（只读审查 2026-11-06 第二轮建议） ----------------
+    log("实验 17 训练污染鲁棒性：正常训练集混入 0 / 0.05% / 0.1% 真实欺诈（预注册 seed=200，不复制样本）")
+    fraud_train_idx = np.where(ytr == 1)[0]
+    n_normal = int(normal_mask.sum())
+    all_normal_pos = np.where(normal_mask)[0]          # 与主实验 PCA/IF 相同的全量正常拟合集
+    ae_base_row = next(r for r in ae_rows if r["model"] == "普通AE" and r["seed"] == 42)  # AE 基线引用实验12
+    poll_rows = []
+    for label, frac in (("0（基线）", 0.0), ("0.05%", 0.0005), ("0.1%", 0.001)):
+        n_poll = int(round(n_normal * frac))
+        rng_p = np.random.default_rng(200)
+        poll = rng_p.choice(fraud_train_idx, size=n_poll, replace=False) if n_poll else np.array([], dtype=int)
+        Xv_all_train = scaler_v.transform(train_df[data.V_COLS].to_numpy(dtype=float))
+        # PCA/IF：全量正常 + 污染（基线口径与主实验一致，污染效应才可比）
+        sel_full = np.concatenate([all_normal_pos, poll])
+        pca_p = PCA(n_components=26, random_state=config.SEEDS[0]).fit(Xv_all_train[sel_full])
+        rstd_p = models_extra.fit_whitened_resid(pca_p, Xv_all_train[sel_full])
+        sv_p = models_extra.whitened_resid_score(pca_p, Xv_va, rstd_p)
+        st_p = models_extra.whitened_resid_score(pca_p, Xv_te, rstd_p)
+        tau_p = evaluate.f2_threshold(yva, sv_p)
+        m_p = evaluate.metrics_at(yte, st_p, tau_p)
+        poll_rows.append(dict(model="PCA(n=26,标准化)", polluted=label, n_fraud_mixed=len(poll),
+                              val_ap=evaluate.ap(yva, sv_p), test_ap=evaluate.ap(yte, st_p),
+                              precision=m_p["precision"], recall=m_p["recall"], F2=m_p["F2"]))
+        m_ifp = train.make_iforest(*if_cfg, config.SEEDS[0]).fit(Xtr[sel_full])
+        sv_i, st_i = train.anomaly_score(m_ifp, Xva), train.anomaly_score(m_ifp, Xte)
+        tau_i = evaluate.f2_threshold(yva, sv_i)
+        m_i = evaluate.metrics_at(yte, st_i, tau_i)
+        poll_rows.append(dict(model="IF-full", polluted=label, n_fraud_mixed=len(poll),
+                              val_ap=evaluate.ap(yva, sv_i), test_ap=evaluate.ap(yte, st_i),
+                              precision=m_i["precision"], recall=m_i["recall"], F2=m_i["F2"]))
+        # AE：其自身协议（时间前 90% 正常 + 早停预留），基线档直接引用实验 12 的 seed42 结果
+        if len(poll) == 0:
+            poll_rows.append(dict(model="AE(8维,seed42)", polluted=label, n_fraud_mixed=0,
+                                  val_ap=ae_base_row["val_ap"], test_ap=ae_base_row["test_ap"],
+                                  precision=ae_base_row["precision"], recall=ae_base_row["recall"], F2=ae_base_row["F2"]))
+        else:
+            ae_fit_pos = np.concatenate([fit_positions, poll])
+            ae_p = models_extra.TorchAE(seed=42, noise=0.0)
+            ae_p.fit(Xv_all_train[ae_fit_pos], Xv_ae_es, log=log)
+            sv_a, st_a = ae_p.score(Xv_va), ae_p.score(Xv_te)
+            tau_a = evaluate.f2_threshold(yva, sv_a)
+            m_a = evaluate.metrics_at(yte, st_a, tau_a)
+            poll_rows.append(dict(model="AE(8维,seed42)", polluted=label, n_fraud_mixed=len(poll),
+                                  val_ap=evaluate.ap(yva, sv_a), test_ap=evaluate.ap(yte, st_a),
+                                  precision=m_a["precision"], recall=m_a["recall"], F2=m_a["F2"]))
+        log(f"  污染 {label}（混入 {len(poll)} 条）：PCA testAP={poll_rows[-3]['test_ap']:.4f}, "
+            f"IF={poll_rows[-2]['test_ap']:.4f}, AE={poll_rows[-1]['test_ap']:.4f}")
+    df_poll = pd.DataFrame(poll_rows)
+    log("\n" + df_poll.to_string(index=False))
+    mf["pollution"] = {"rows": df_poll.to_dict(orient="records"),
+                       "note": "污染样本从训练期真实欺诈抽取（seed=200），验证/测试集不变；"
+                               "PCA/IF 拟合集=全量正常+污染（与主实验基线同口径），AE 按其时间末尾预留协议"}
+
+    # ---------------- 实验 18：误报漏报互补分析（先证明互补，再谈融合） ----------------
+    log("实验 18 误报漏报互补：FN 互补矩阵 + FP Jaccard + 相同审核量并集增益（每万笔前 50）")
+    tau_pca_now = tau_pcv
+    preds = {
+        "PCA(n=26)": (s_te_pcv >= tau_pca_now, None),
+        "PCA标准化": (s_te_w >= tau_w, None),
+        "HGB": (s_te_hgb >= tau_hgb, None),
+        "LR": (s_te_lr >= tau_lr, None),
+        "LOF": (s_te_lof >= tau_lof, None),
+    }
+    fraud_mask_te = yte == 1
+    # FN 互补矩阵：每模型 FN 及其中其他模型（阈值口径）能检出的数量
+    comp_rows = []
+    names = list(preds)
+    for name, (alert, _) in preds.items():
+        fn_idx = set(np.where(fraud_mask_te & ~alert)[0].tolist())
+        row = dict(model=name, FN=len(fn_idx))
+        for name2 in names:
+            if name2 == name:
+                continue
+            row[f"{name2}可补"] = len(fn_idx & set(np.where(preds[name2][0])[0].tolist()))
+        comp_rows.append(row)
+    df_comp = pd.DataFrame(comp_rows)
+    log("FN 互补（各模型漏掉中，其他模型能检出的笔数）:\n" + df_comp.to_string(index=False))
+    # FP Jaccard（阈值口径告警的正常交易集合重叠）
+    jac_rows = []
+    for i, n1 in enumerate(names):
+        for n2 in names[i+1:]:
+            f1 = set(np.where((~fraud_mask_te) & preds[n1][0])[0].tolist())
+            f2 = set(np.where((~fraud_mask_te) & preds[n2][0])[0].tolist())
+            jac_rows.append(dict(pair=f"{n1}×{n2}", FP_1=len(f1), FP_2=len(f2),
+                                 jaccard=round(len(f1 & f2) / len(f1 | f2), 3) if f1 | f2 else 0.0))
+    df_jac = pd.DataFrame(jac_rows)
+    # 相同审核量并集增益（每万笔 50：两模型 top 集合并集 TP）
+    k50 = max(1, int(round(len(yte) * 0.005)))
+    def top_set(s):
+        return set(np.argsort(-s)[:k50].tolist())
+    union_rows = []
+    tp_pca = len(top_set(s_te_pcv) & set(np.where(fraud_mask_te)[0].tolist()))
+    for name, s in (("HGB", s_te_hgb), ("LR", s_te_lr), ("AE(seed52)", next(s for n, sd, _, s, _ in all_aes if n == "普通AE" and sd == 52))):
+        u = top_set(s_te_pcv) | top_set(s)
+        union_rows.append(dict(combo=f"PCA∪{name}", TP_union=len(u & set(np.where(fraud_mask_te)[0].tolist())),
+                               TP_pca_alone=tp_pca, gain=len(u & set(np.where(fraud_mask_te)[0].tolist())) - tp_pca))
+    df_union = pd.DataFrame(union_rows)
+    log(f"同预算并集（每万笔50，单PCA TP={tp_pca}）:\n" + df_union.to_string(index=False))
+    mf["complementarity"] = {"fn_matrix": df_comp.to_dict(orient="records"),
+                             "fp_jaccard": df_jac.to_dict(orient="records"),
+                             "budget_union": df_union.to_dict(orient="records"),
+                             "note": "组合仅作并集上限分析（非可部署融合）；是否融合取决于错误互补程度，规则须在验证集确定"}
+
     # ---------------- 一致性校验：逐条 vs 批量 ----------------
     pkg = predict.load_model(os.path.join(stage, "if_full_seed42.joblib"))
     sample = test_df.sample(200, random_state=0)
@@ -763,6 +866,10 @@ def _run():
     df_budget.to_csv(os.path.join(res_dir, "review_budget.csv"), index=False)
     df_fair.to_csv(os.path.join(res_dir, "ae_pca_fair.csv"), index=False)
     df_seg_pca.to_csv(os.path.join(res_dir, "pca_time_stability.csv"), index=False)
+    df_poll.to_csv(os.path.join(res_dir, "train_pollution.csv"), index=False)
+    df_comp.to_csv(os.path.join(res_dir, "fn_complementarity.csv"), index=False)
+    df_jac.to_csv(os.path.join(res_dir, "fp_jaccard.csv"), index=False)
+    df_union.to_csv(os.path.join(res_dir, "budget_union.csv"), index=False)
 
     mf["timing"]["total_sec"] = round(time.perf_counter() - t_start, 2)
     mf["algo_comparison"] = df_main[["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
@@ -774,7 +881,8 @@ def _run():
                   df_pca, df_pca_v, best_nc, df_fusion, df_few, few_summary,
                   df_wilson, df_segments, df_freeze, verdict,
                   df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v,
-                  df_fair, fair_verdict, df_seg_pca)
+                  df_fair, fair_verdict, df_seg_pca,
+                  df_poll, df_comp, df_union)
 
     # ---------------- 全部落盘完成 → 最后才发布默认模型（保护闭合） ----------------
     # 发布置于 summary/manifest 之后：任何后续步骤失败时 run 标 failed，
@@ -831,7 +939,8 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
                   consistency, if_cfg, lof_nn, run_id, df_pca, df_pca_v, best_nc,
                   df_fusion, df_few, few_summary, df_wilson, df_segments, df_freeze, fz_verdict,
                   df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v,
-                  df_fair, fair_verdict, df_seg_pca):
+                  df_fair, fair_verdict, df_seg_pca,
+                  df_poll, df_comp, df_union):
     lines = [
         "# 实验汇总（真实运行输出，v1.1）", "",
         f"- run_id: `{run_id}`（完整 manifest 见 manifest.json）",
@@ -884,6 +993,11 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
         f"判定: {fair_verdict}", "",
         "## 实验 16 跨时间稳定性（测试集 4 段段内 AP：PCA 24/26/26+标准化残差）",
         df_seg_pca.pivot(index='segment', columns='model', values='seg_ap').to_markdown(), "",
+        "## 实验 17 训练污染鲁棒性（0/0.05%/0.1% 真实欺诈混入，seed=200，验证/测试不变）",
+        df_poll.to_markdown(index=False), "",
+        "## 实验 18 误报漏报互补（FN 互补矩阵 + 同预算并集增益；先证明互补再谈融合）",
+        df_comp.to_markdown(index=False), "",
+        df_union.to_markdown(index=False), "",
         "提升归因（实验 11）：0.695→0.725 来自独立选维（n=24→26），再 +0.002 来自逐特征残差标准化；"
         "标准化的'白化'表述不准确——仅除以各坐标训练标准差，未消除残差间相关性。", "",
         f"- 逐条 vs 批量评分一致性: {consistency}", "",
