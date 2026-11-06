@@ -770,6 +770,18 @@ def _run():
         poll_rows.append(dict(model="IF-full", polluted=label, n_fraud_mixed=len(poll),
                               val_ap=evaluate.ap(yva, sv_i), test_ap=evaluate.ap(yte, st_i),
                               precision=m_i["precision"], recall=m_i["recall"], F2=m_i["F2"]))
+        # PCA-R：同一污染集上改用迭代修剪稳健拟合（应急缓解；干净场景有损，见 0% 档对照）
+        pca_r, kept_r = models_extra.fit_robust_pca(Xv_all_train[sel_full], n_components=26)
+        rstd_r = models_extra.fit_whitened_resid(pca_r, Xv_all_train[sel_full][kept_r])
+        sv_r = models_extra.whitened_resid_score(pca_r, Xv_va, rstd_r)
+        st_r = models_extra.whitened_resid_score(pca_r, Xv_te, rstd_r)
+        tau_r = evaluate.f2_threshold(yva, sv_r)
+        m_r = evaluate.metrics_at(yte, st_r, tau_r)
+        kept_fraud_r = int((ytr[sel_full][kept_r] == 1).sum())
+        poll_rows.append(dict(model="PCA-R(迭代修剪)", polluted=label, n_fraud_mixed=len(poll),
+                              val_ap=evaluate.ap(yva, sv_r), test_ap=evaluate.ap(yte, st_r),
+                              precision=m_r["precision"], recall=m_r["recall"], F2=m_r["F2"],
+                              kept_fraud=kept_fraud_r))
         # AE：其自身协议（时间前 90% 正常 + 早停预留），基线档直接引用实验 12 的 seed42 结果
         if len(poll) == 0:
             poll_rows.append(dict(model="AE(8维,seed42)", polluted=label, n_fraud_mixed=0,
@@ -789,13 +801,16 @@ def _run():
             poll_rows.append(dict(model="AE(8维,seed42)", polluted=label, n_fraud_mixed=len(poll),
                                   val_ap=evaluate.ap(yva, sv_a), test_ap=evaluate.ap(yte, st_a),
                                   precision=m_a["precision"], recall=m_a["recall"], F2=m_a["F2"]))
-        log(f"  污染 {label}（混入 {len(poll)} 条）：PCA testAP={poll_rows[-3]['test_ap']:.4f}, "
-            f"IF={poll_rows[-2]['test_ap']:.4f}, AE={poll_rows[-1]['test_ap']:.4f}")
+        log(f"  污染 {label}（混入 {len(poll)} 条）：PCA={poll_rows[-4]['test_ap']:.4f}, "
+            f"IF={poll_rows[-3]['test_ap']:.4f}, PCA-R={poll_rows[-2]['test_ap']:.4f}"
+            f"(残留欺诈 {poll_rows[-2].get('kept_fraud', 0)}), AE={poll_rows[-1]['test_ap']:.4f}")
     df_poll = pd.DataFrame(poll_rows)
     log("\n" + df_poll.to_string(index=False))
     mf["pollution"] = {"rows": df_poll.to_dict(orient="records"),
                        "note": "污染样本从训练期真实欺诈抽取（seed=200），验证/测试集不变；"
-                               "PCA/IF 拟合集=全量正常+污染（与主实验基线同口径），AE 按其时间末尾预留协议"}
+                               "PCA/IF 拟合集=全量正常+污染（与主实验基线同口径），AE 按其时间末尾预留协议；"
+                               "PCA-R=迭代修剪(3轮×2%)应急缓解：污染场景从崩塌恢复至 ~0.65，"
+                               "但干净场景有损(0.728→0.646，正常长尾被剪)——不设为默认，仅污染已知时使用"}
 
     # ---------------- 实验 18：误报漏报互补分析（先证明互补，再谈融合） ----------------
     log("实验 18 误报漏报互补：FN 互补矩阵 + FP Jaccard + 相同审核量并集增益（每万笔前 50）")

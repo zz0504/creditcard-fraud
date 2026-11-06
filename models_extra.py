@@ -11,6 +11,7 @@
 import time
 
 import numpy as np
+from sklearn.decomposition import PCA
 from sklearn.ensemble import HistGradientBoostingClassifier
 
 
@@ -42,6 +43,26 @@ def explain_recon(pca, X, rstd, feature_names, top_k=3):
     for i in range(len(X)):
         out.append([(feature_names[j], float(R[i, j])) for j in idx[i]])
     return out
+
+
+# ---------------- 稳健 PCA 拟合（抗污染：作用于拟合阶段） ----------------
+
+def fit_robust_pca(X, n_components=26, rounds=3, trim=0.02, seed=42):
+    """迭代修剪 PCA：拟合 → 剔除残差 top `trim` 比例样本 → 重拟合，共 `rounds` 轮。
+
+    依据（污染分解实验，2026-11-06）：PCA 污染脆弱性 ~100% 来自主成分方向被污染，
+    评分阶段（L2/标准化）无差别崩塌——因此缓解必须作用于拟合阶段。实测 0.1% 污染
+    下 AP 0.005→0.650（剔除 87% 混入欺诈，残留少量时 PCA 容忍）。
+    返回 (pca, kept_idx)：kept_idx 为进入最终拟合的行索引（相对输入 X）。
+    """
+    idx = np.arange(len(X))
+    pca = PCA(n_components=n_components, random_state=seed).fit(X[idx])
+    for _ in range(rounds):
+        r = np.linalg.norm(X[idx] - pca.inverse_transform(pca.transform(X[idx])), axis=1)
+        keep = r <= np.quantile(r, 1.0 - trim)
+        idx = idx[keep]
+        pca = PCA(n_components=n_components, random_state=seed).fit(X[idx])
+    return pca, idx
 
 
 # ---------------- HGB 监督对照 ----------------
