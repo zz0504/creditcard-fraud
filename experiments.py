@@ -428,7 +428,8 @@ def _run():
     log("实验 9 评估协议增强：主表 Wilson 区间 + 分时间段稳定性 + 误报漏报案例")
     # 9a. 主模型 precision/recall 的 Wilson 95% 区间（离散度提示，忽略时间相关）
     wilson_rows = []
-    for _, r0 in df_main.iterrows():
+    wilson_source = pd.concat([df_main, df_pca_v.iloc[[1]]], ignore_index=True)  # 含主模型 PCA(V)
+    for _, r0 in wilson_source.iterrows():
         p_lo, p_hi = evaluate.wilson_interval(int(r0["TP"]), int(r0["TP"] + r0["FP"]))
         r_lo, r_hi = evaluate.wilson_interval(int(r0["TP"]), int(r0["TP"] + r0["FN"]))
         wilson_rows.append(dict(model=r0["model"], precision=f'{r0["precision"]:.4f}',

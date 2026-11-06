@@ -1,6 +1,6 @@
 # 信用卡欺诈异常检测教学原型
 
-基于 Kaggle `creditcard.csv` 数据集（V1–V28 主成分 + Amount，284,807 条欧洲持卡人交易，欺诈率约 0.17%）的半监督异常检测原型：**孤立森林 / LOF 异常检测 + PCA 重构误差基线 + 逻辑回归监督参照**，配套 Streamlit 检测台做批量交易筛查演示。PCA 目前仅有实验结果，尚未保存为本检测台的兼容模型包。
+基于 Kaggle `creditcard.csv` 数据集（V1–V28 主成分 + Amount，284,807 条欧洲持卡人交易，欺诈率约 0.17%）的半监督异常检测原型：**孤立森林 / LOF 异常检测 + PCA 重构误差 + 逻辑回归监督参照**，配套 Streamlit 检测台做批量交易筛查演示。四类模型均有可加载的模型包，PCA(仅V) 为当前推荐演示模型（测试集 AP 0.695）。
 
 > 定位：教学与研究原型。输出供人工复核的可疑交易提示，不接入真实支付清算。
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | IsolationForest（full / 20k 子样本） | 半监督异常检测 | 训练集**正常样本** |
 | LocalOutlierFactor（novelty 模式） | 半监督异常检测 | 训练集正常样本的固定 20k 参考子样本 |
-| PCA 重构误差（n=24） | 正常样本训练的异常检测基线 | 训练集正常样本 |
+| PCA 重构误差（n=24，仅 V1–V28） | 正常样本训练的异常检测（28 维特征契约） | 训练集正常样本 |
 | LogisticRegression（class_weight=balanced） | 监督参照 | 完整带标签训练集 |
 
 特征流程：`V1–V28 + log1p(Amount)` 共 29 维，RobustScaler **仅在训练正常样本上 fit**，验证/测试/新数据只 transform。
@@ -36,11 +36,11 @@ python experiments.py
 # 3. 启动检测台界面
 streamlit run app.py
 
-# 4. 回归测试（18 项）
+# 4. 回归测试（45 项：正确性 18 + PCA 契约 10 + 前端 8 + run 状态机 3 + 评估协议 6）
 python tests/test_correctness.py
 ```
 
-## 主要结果（run `20261105_162705_5548954f`，seed=42）
+## 主要结果（run `20261106_104755_26ee99e8`，seed=42；数字与各历史 run 逐位一致）
 
 | 模型 | 验证集 AP | 测试集 AP | 精确率 | 召回率 | F2 | 告警数 |
 |---|---|---|---|---|---|---|
@@ -52,17 +52,25 @@ python tests/test_correctness.py
 
 关键发现：**仅用 V1–V28 的 PCA 重构误差**（正常样本训练，验证标签用于选型与阈值校准）测试集 AP 0.695、精确率 0.862，逼近监督参照 LR；消融显示 Amount 列反而稀释了重构误差信号（29 特征版 AP 0.613）。
 
+补充结论（同 run，实验 7–9）：
+
+- **分数融合**（rank 等权）：无监督组合 F2 0.581 优于最佳单组件（LOF 0.515），但排序质量被弱组件稀释（AP 0.169 < PCA 单模型 0.695）——判定与排序两个维度须分开评价。
+- **少标签 LR**：50 个欺诈标签（全量 342 的 14.6%）即达测试 AP 0.676±0.082，与 PCA（0.695）区间重叠、二者相当；k=10 时抽样运气主导（单次 0.404–0.652）。
+- **不确定性口径**：测试集欺诈仅 74 条，一条检出差异≈1.35pp；Wilson 95% 区间只作计数离散提示（如 PCA 精确率 0.862 → [0.751, 0.928]），忽略时间相关，不作为无条件置信证据；分时间段与误报漏报案例见 `results/time_segments.csv`、`results/error_cases.csv`。
+
 ## 复现与追溯
 
 每次 `experiments.py` 生成独立 run 目录 `outputs/runs/<run_id>/`：
 
 ```
-results/     各实验 CSV（算法比较、消融、阈值分析、告警预算、随机性、PCA 基线）
-figures/     PR 曲线等图表
+status.json    run 状态机（running → completed / failed）
+results/       各实验 CSV（算法比较、消融、阈值、告警预算、随机性、PCA、融合、少标签、Wilson、分时段、误报案例）
+figures/       PR 曲线等图表
+models/        本 run 模型包暂存（检查通过后才切换为默认并归档旧版）
 manifest.json  数据/源码 SHA-256、依赖版本、切分与种子、选定配置、耗时
 ```
 
-随机种子预注册 `SEEDS=[42,52,62]`，不挑选最好的一次；旧模型包自动归档至 `models/archive/<run_id>/`。
+随机种子预注册 `SEEDS=[42,52,62]`，不挑选最好的一次。模型包先写入 run 内暂存目录，**一致性检查（逐条 vs 批量、PCA 重载）通过后**才切换 `models/` 默认包并归档旧版至 `models/archive/<run_id>/`；实验中途失败时默认模型保持可用，失败证据写入 `status.json`。
 
 ## 目录结构
 
@@ -82,6 +90,8 @@ tools/verify_existing_thresholds.py  旧模型阈值只读对账
 ```
 
 模型包、数据与输出不入库（见 `.gitignore`），经 manifest SHA-256 关联。
+
+系统架构与数据流图（四层泳道：数据 → 特征训练 → 发布状态机 → 推理界面）：[docs/architecture.drawio](docs/architecture.drawio)，用 draw.io / diagrams.net 打开可编辑。
 
 
 ## 新版检测台使用方式

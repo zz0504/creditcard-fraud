@@ -1,0 +1,37 @@
+<mxfile host="app.diagrams.net" agent="creditcard_fraud" version="24.7.7">
+  <diagram id="arch" name="系统架构与数据流">
+    <mxGraphModel dx="1200" dy="800" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="t1" value="信用卡欺诈异常检测系统 · 架构与数据流（v1.3）" style="text;html=1;fontSize=20;fontStyle=1;fontColor=#1B2A4A;align=left;" vertex="1" parent="1"><mxGeometry x="40" y="20" width="640" height="30" as="geometry" /></mxCell>
+        <mxCell id="lane1" value="数据层" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#EDE7D8;strokeColor=#1B2A4A;fontColor=#1B2A4A;verticalAlign=top;fontStyle=1;" vertex="1" parent="1"><mxGeometry x="40" y="70" width="190" height="380" as="geometry" /></mxCell>
+        <mxCell id="lane2" value="特征与训练层" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#EDE7D8;strokeColor=#1B2A4A;fontColor=#1B2A4A;verticalAlign=top;fontStyle=1;" vertex="1" parent="1"><mxGeometry x="290" y="70" width="190" height="380" as="geometry" /></mxCell>
+        <mxCell id="lane3" value="发布层（run 状态机）" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#EDE7D8;strokeColor=#1B2A4A;fontColor=#1B2A4A;verticalAlign=top;fontStyle=1;" vertex="1" parent="1"><mxGeometry x="540" y="70" width="200" height="380" as="geometry" /></mxCell>
+        <mxCell id="lane4" value="推理与界面层" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#EDE7D8;strokeColor=#1B2A4A;fontColor=#1B2A4A;verticalAlign=top;fontStyle=1;" vertex="1" parent="1"><mxGeometry x="800" y="70" width="190" height="380" as="geometry" /></mxCell>
+        <mxCell id="n1" value="creditcard.csv&#10;284,807 条（SHA-256 记录）" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#1B2A4A;fontColor=#1B2A4A;" vertex="1" parent="lane1"><mxGeometry x="15" y="40" width="160" height="50" as="geometry" /></mxCell>
+        <mxCell id="n2" value="data.py&#10;校验·去重·时间切分&#10;train 170236 / val 56744 / test 56746" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#1B2A4A;fontColor=#1B2A4A;" vertex="1" parent="lane1"><mxGeometry x="15" y="130" width="160" height="60" as="geometry" /></mxCell>
+        <mxCell id="n3" value="features.py&#10;特征契约：29 维(V+Amount) / 28 维(仅V)&#10;RobustScaler 仅训练正常样本 fit" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#1E5C46;fontColor=#1B2A4A;" vertex="1" parent="lane2"><mxGeometry x="15" y="40" width="160" height="60" as="geometry" /></mxCell>
+        <mxCell id="n4" value="train.py / experiments.py&#10;IF · LOF · PCA重构误差 · LR参照&#10;验证集 AP 选型 + F2 阈值" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#1E5C46;fontColor=#1B2A4A;" vertex="1" parent="lane2"><mxGeometry x="15" y="140" width="160" height="60" as="geometry" /></mxCell>
+        <mxCell id="n5" value="实验 1–9&#10;消融/阈值/随机性/融合&#10;少标签/Wilson/分时段" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#1E5C46;fontColor=#1B2A4A;" vertex="1" parent="lane2"><mxGeometry x="15" y="250" width="160" height="60" as="geometry" /></mxCell>
+        <mxCell id="n6" value="outputs/runs/&lt;run_id&gt;/&#10;status.json: running→completed/failed&#10;models/ 暂存 + manifest.json" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#B3372B;fontColor=#1B2A4A;" vertex="1" parent="lane3"><mxGeometry x="15" y="40" width="170" height="70" as="geometry" /></mxCell>
+        <mxCell id="n7" value="一致性检查&#10;逐条 vs 批量 · PCA 重载&#10;不通过 → failed（默认模型不动）" style="rhombus;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#B3372B;fontColor=#1B2A4A;" vertex="1" parent="lane3"><mxGeometry x="15" y="160" width="170" height="90" as="geometry" /></mxCell>
+        <mxCell id="n8" value="models/（默认模型包）&#10;通过后切换；旧版归档&#10;models/archive/&lt;run_id&gt;/" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#1E5C46;fontColor=#1B2A4A;" vertex="1" parent="lane3"><mxGeometry x="15" y="290" width="170" height="70" as="geometry" /></mxCell>
+        <mxCell id="n9" value="predict.py&#10;契约化评分（单笔=批量）&#10;PCA=L2 重构误差" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#1E5C46;fontColor=#1B2A4A;" vertex="1" parent="lane4"><mxGeometry x="15" y="40" width="160" height="60" as="geometry" /></mxCell>
+        <mxCell id="n10" value="app.py · ui_logic.py&#10;检测台五页面&#10;阈值原子更新 · 导出对账" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FBF8F0;strokeColor=#1E5C46;fontColor=#1B2A4A;" vertex="1" parent="lane4"><mxGeometry x="15" y="150" width="160" height="60" as="geometry" /></mxCell>
+        <mxCell id="n11" value="人工复核&#10;可疑清单 CSV 下载&#10;（不接入支付清算）" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F5F1E6;strokeColor=#B3372B;fontColor=#1B2A4A;dashed=1;" vertex="1" parent="lane4"><mxGeometry x="15" y="260" width="160" height="60" as="geometry" /></mxCell>
+        <mxCell id="e1" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#1B2A4A;" edge="1" parent="1" source="n1" target="n2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e2" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#1B2A4A;" edge="1" parent="1" source="n2" target="n3"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e3" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#1E5C46;" edge="1" parent="1" source="n3" target="n4"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e4" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#1E5C46;" edge="1" parent="1" source="n4" target="n5"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e5" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#B3372B;" edge="1" parent="1" source="n4" target="n6"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e6" value="检查" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#B3372B;fontColor=#1B2A4A;" edge="1" parent="1" source="n6" target="n7"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e7" value="PASS" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#1E5C46;fontColor=#1E5C46;" edge="1" parent="1" source="n7" target="n8"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e8" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#1E5C46;" edge="1" parent="1" source="n8" target="n9"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e9" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#1E5C46;" edge="1" parent="1" source="n9" target="n10"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e10" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#B3372B;dashed=1;" edge="1" parent="1" source="n10" target="n11"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e11" value="FAILED：证据保留&#10;默认模型不切换" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#B3372B;fontColor=#B3372B;dashed=1;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="n7" target="n6"><mxGeometry relative="1" as="geometry" /></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
