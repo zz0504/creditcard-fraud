@@ -278,7 +278,9 @@ elif page == '交易检测':
                 index=list(catalog).index(st.session_state.selected_model),
                 format_func=lambda k: catalog[k]['name'] + (' · 推荐体验' if k == recommended else ''))
             entry, pkg = catalog[selected], catalog[selected]['pkg']
-            descriptions = {'lof':'比较交易与邻近样本的差异，寻找局部异常。', 'lr':'利用已标注的正常与欺诈交易训练，作为监督参照。'}
+            descriptions = {'lof':'比较交易与邻近样本的差异，寻找局部异常。',
+                            'lr':'利用已标注的正常与欺诈交易训练，作为监督参照。',
+                            'pca_recon':'用正常交易学到的主成分重构每笔交易，重构误差越大越可疑。仅使用 V1–V28 特征。'}
             st.write(descriptions.get(pkg['kind'], '通过随机切分寻找更容易被隔离的异常交易。'))
             st.caption('推荐依据：已保存异常模型的验证集 AP，不依据这批数据的标签。')
             st.metric('默认判定阈值', f'{pkg["threshold"]:.6f}')
@@ -389,7 +391,7 @@ elif page == '研究资料':
                          '特征数':len(pkg['feature_names']),'验证集 AP':pkg.get('val_metrics',{}).get('ap'),
                          '默认阈值':pkg['threshold'],'模型文件':filename})
         st.dataframe(pd.DataFrame(rows),hide_index=True,width='stretch')
-    st.info('PCA 已有实验结果，但目前没有接入本检测台的兼容模型包，因此不展示为可运行模型。')
+    st.info('PCA(仅V特征) 已接入检测：模型包 pca_v_seed42.joblib，28 维特征契约（上传文件仍按 29 列校验，Amount 列对 PCA 仅作展示）。')
     with st.expander('查看已保存的实验记录', expanded=True):
         runs, incomplete = ui.completed_runs(config.RUNS_DIR)
         st.caption('仅列出有结果表、摘要及一致性通过记录的运行；已有一致性检查不等于全部模型均完成验收。')

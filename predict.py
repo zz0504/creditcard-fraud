@@ -23,28 +23,31 @@ def load_model(path: str) -> dict:
     return train.load_package(path)
 
 
-def check_columns(df: pd.DataFrame, require_class: bool = False) -> None:
-    """输入须包含 29 个特征列；缺列明确报错（不静默删除）。
+def check_columns(df: pd.DataFrame, feature_cols=None, require_class: bool = False) -> None:
+    """输入须包含特征契约声明的列；缺列明确报错（不静默删除）。
 
-    同时校验：所有特征列为有限数值；Amount 非负；Class 列存在时取值须为 0/1。
-    require_class=True 时额外要求 Class 列必须存在。
+    feature_cols 默认为 29 特征（V1–V28+Amount）；仅 V 特征的模型包传 28 列契约，
+    此时 Amount 不再是必需列。同时校验：特征列为有限数值；Amount 在契约内时非负；
+    Class 列存在时取值须为 0/1。require_class=True 时额外要求 Class 列必须存在。
     """
     if df is None or len(df) == 0:
         raise ValueError("输入为空表或零行")
-    missing = [c for c in features.FEATURE_COLS if c not in df.columns]
+    cols = list(features.FEATURE_COLS if feature_cols is None else feature_cols)
+    missing = [c for c in cols if c not in df.columns]
     if missing:
         raise ValueError(f"输入缺少特征列: {missing}")
 
-    for c in features.FEATURE_COLS:
+    for c in cols:
         converted = pd.to_numeric(df[c], errors="coerce").astype(float)
         bad = df.index[converted.isna() | ~np.isfinite(converted)].tolist()
         if bad:
             raise ValueError(f"特征列 {c} 第 {bad[:10]} 行存在非数值/非有限值")
 
-    amt = pd.to_numeric(df["Amount"], errors="coerce").astype(float)
-    neg = df.index[amt < 0].tolist()
-    if neg:
-        raise ValueError(f"Amount 存在负值，行号 {neg[:10]}（真实交易金额不得为负）")
+    if "Amount" in cols:
+        amt = pd.to_numeric(df["Amount"], errors="coerce").astype(float)
+        neg = df.index[amt < 0].tolist()
+        if neg:
+            raise ValueError(f"Amount 存在负值，行号 {neg[:10]}（真实交易金额不得为负）")
 
     if "Class" in df.columns:
         cls = pd.to_numeric(df["Class"], errors="coerce")
@@ -56,10 +59,18 @@ def check_columns(df: pd.DataFrame, require_class: bool = False) -> None:
 
 
 def score_dataframe(df: pd.DataFrame, pkg: dict, threshold: float | None = None) -> pd.DataFrame:
-    """批量评分：返回原行 + anomaly_score / is_suspicious / threshold / model_version。"""
-    check_columns(df)
-    X = features.transform(df, pkg["scaler"], pkg["log_amount"])
-    if pkg["kind"] == "lr":
+    """批量评分：按模型包特征契约取列，返回 anomaly_score / is_suspicious / threshold / model_version。
+
+    kind='pca_recon'：分数 = 缩放后特征的 L2 重构误差（与实验代码同式），逐笔独立、
+    不依赖同批其他交易。
+    """
+    contract = list(pkg.get("feature_names") or features.FEATURE_COLS)
+    check_columns(df, feature_cols=contract)
+    X = features.transform_contract(df, pkg["scaler"], contract, pkg.get("log_amount", True))
+    if pkg["kind"] == "pca_recon":
+        m = pkg["model"]
+        scores = np.linalg.norm(X - m.inverse_transform(m.transform(X)), axis=1)
+    elif pkg["kind"] == "lr":
         scores = pkg["model"].predict_proba(X)[:, 1]
     else:
         scores = -pkg["model"].score_samples(X)

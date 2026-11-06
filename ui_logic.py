@@ -13,7 +13,7 @@ import predict
 
 
 MODEL_NAMES = {'lof': 'LOF · 局部离群因子', 'if': '孤立森林', 'iforest': '孤立森林',
-               'lr': '逻辑回归 · 监督参照'}
+               'lr': '逻辑回归 · 监督参照', 'pca_recon': 'PCA 重构误差 · 仅V特征'}
 
 
 def digest_bytes(raw):
@@ -70,16 +70,18 @@ def validate_package(pkg):
     required = {'kind', 'model', 'scaler', 'threshold', 'feature_names', 'log_amount'}
     if not required.issubset(pkg):
         raise ValueError('模型包信息不完整，无法用于检测。')
-    if pkg['kind'] not in {'lof', 'if', 'iforest', 'lr'}:
+    if pkg['kind'] not in {'lof', 'if', 'iforest', 'lr', 'pca_recon'}:
         raise ValueError('该模型尚未接入当前推理流程。')
-    if list(pkg['feature_names']) != features.FEATURE_COLS:
-        raise ValueError('模型特征协议不匹配，请使用当前 29 特征模型包。')
+    allowed = [list(features.V_COLS)] if pkg['kind'] == 'pca_recon' else [list(features.FEATURE_COLS), list(features.V_COLS)]
+    if list(pkg['feature_names']) not in allowed:
+        raise ValueError('模型特征协议不匹配：仅支持 29 特征（V1–V28+Amount）或仅 V1–V28 契约；'
+                         '仅 V 特征 PCA 包必须声明 28 列契约。')
     if not np.isfinite(pkg['threshold']):
         raise ValueError('模型默认阈值不是有限数值。')
 
 
 def score_in_batches(df, pkg, batch_size=8192):
-    predict.check_columns(df)
+    predict.check_columns(df, feature_cols=list(pkg['feature_names']))
     validate_package(pkg)
     return pd.concat([predict.score_dataframe(df.iloc[s:s + batch_size], pkg)
                       for s in range(0, len(df), batch_size)], ignore_index=True)

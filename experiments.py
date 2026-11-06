@@ -70,7 +70,7 @@ def run_locked_model(name, kind, model, fit_sec, scope, seed, cfg, Xva, yva, Xte
 
 
 def run_pca_baseline(Xn_fit, Xva, Xte, yva, yte, n_components, seed, label=None):
-    """PCA 重构误差异常评分基线（优化方案 §四.2）：训练正常样本拟合。"""
+    """PCA 重构误差异常评分基线（优化方案 §四.2）：训练正常样本拟合。返回含模型对象供模型包保存。"""
     pca = PCA(n_components=n_components, random_state=seed)
     t0 = time.perf_counter()
     pca.fit(Xn_fit)
@@ -92,7 +92,7 @@ def run_pca_baseline(Xn_fit, Xva, Xte, yva, yte, n_components, seed, label=None)
                fit_sec=round(fit_sec, 2), predict_sec_val=0.0,
                predict_sec_test=round(score_sec, 2),
                **{k: m[k] for k in METRIC_KEYS})
-    return row, s_va, s_te, tau
+    return row, s_va, s_te, tau, pca
 
 
 def rank_norm(s: np.ndarray) -> np.ndarray:
@@ -203,7 +203,8 @@ def main():
     log("\n" + df_main.to_string(index=False))
 
     # ---------------- 模型包：先归档旧版，再保存新版 ----------------
-    pkg_names = ("if_full_seed42.joblib", "lof_20k_seed42.joblib", "lr_seed42.joblib")
+    pkg_names = ("if_full_seed42.joblib", "lof_20k_seed42.joblib", "lr_seed42.joblib",
+                 "pca_v_seed42.joblib")
     old = [f for f in pkg_names if os.path.exists(os.path.join(config.MODELS_DIR, f))]
     if old:
         archive_dir = os.path.join(config.MODELS_DIR, "archive", run_id)
@@ -228,7 +229,7 @@ def main():
                        seed=config.SEEDS[0], log_amount=True,
                        val_metrics=dict(ap=evaluate.ap(yva, s_va_lr)))
     mf["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
-                    for f in pkg_names}
+                    for f in pkg_names if f != "pca_v_seed42.joblib"}  # PCA 包在实验 6b 后保存并登记
     mf["thresholds"] = {"IF-full": tau_if, "LOF-20k": tau_lof, "LR": tau_lr}
     log("模型包已保存至 models/（含缩放器、特征清单、阈值与版本信息；旧版已归档）")
 
@@ -289,7 +290,7 @@ def main():
     log("实验 6 PCA 基线：重构误差异常评分，n_components ∈ {8,16,24}，验证集 AP 选型")
     pca_rows = []
     for nc in (8, 16, 24):
-        row_pca, _, _, _ = run_pca_baseline(Xn, Xva, Xte, yva, yte, nc, config.SEEDS[0])
+        row_pca, _, _, _, _ = run_pca_baseline(Xn, Xva, Xte, yva, yte, nc, config.SEEDS[0])
         pca_rows.append(row_pca)
         log(f"  PCA(n={nc}): 验证集 AP={row_pca['val_ap']:.4f}, 测试集 AP={row_pca['test_ap']:.4f}")
     best = max(pca_rows, key=lambda r: r["val_ap"])
@@ -304,8 +305,8 @@ def main():
     Xv_n = scaler_v.transform(Xv_all[normal_mask])
     Xv_va = scaler_v.transform(val_df[data.V_COLS].to_numpy(dtype=float))
     Xv_te = scaler_v.transform(test_df[data.V_COLS].to_numpy(dtype=float))
-    row_v, s_va_pca_v, s_te_pca_v, _ = run_pca_baseline(Xv_n, Xv_va, Xv_te, yva, yte, best_nc, config.SEEDS[0],
-                                                        label=f"PCA(n={best_nc}, 仅V1-V28)")
+    row_v, s_va_pca_v, s_te_pca_v, tau_pca_v, pca_v_model = run_pca_baseline(
+        Xv_n, Xv_va, Xv_te, yva, yte, best_nc, config.SEEDS[0], label=f"PCA(n={best_nc}, 仅V1-V28)")
     best_29 = dict(best)
     best_29["model"] = f"PCA(n={best_nc}, 29特征)"
     df_pca_v = pd.DataFrame([best_29, row_v])
@@ -313,6 +314,25 @@ def main():
     mf["pca"] = {"grid": df_pca.to_dict(orient="records"),
                  "feature_ablation": df_pca_v.to_dict(orient="records"),
                  "selected_n_components": best_nc}
+
+    # PCA(V-only) 模型包（策划书 2026-11-05 §四方向一：研究结果接入系统）
+    train.save_package(os.path.join(config.MODELS_DIR, "pca_v_seed42.joblib"),
+                       model=pca_v_model, scaler=scaler_v, kind="pca_recon",
+                       threshold=tau_pca_v, config_dict=dict(n_components=best_nc),
+                       train_scope="pca_recon_normals", seed=config.SEEDS[0],
+                       log_amount=False, val_metrics=dict(ap=row_v["val_ap"]),
+                       feature_names=data.V_COLS)
+    log(f"PCA(仅V) 模型包已保存至 models/pca_v_seed42.joblib（阈值 {tau_pca_v:.6f}，28 维特征契约）")
+    # 重载一致性：实验代码分数 vs 保存后重载推理分数
+    pkg_pca = predict.load_model(os.path.join(config.MODELS_DIR, "pca_v_seed42.joblib"))
+    reload_scores = predict.score_dataframe(test_df, pkg_pca)["anomaly_score"].to_numpy()
+    pca_reload_diff = float(np.max(np.abs(reload_scores - s_te_pca_v)))
+    pca_reload_ok = "PASS" if pca_reload_diff == 0.0 else f"FAIL (max_diff={pca_reload_diff})"
+    log(f"PCA 模型包重载 vs 实验代码分数一致性: {pca_reload_ok}")
+    mf["models"]["pca_v_seed42.joblib"] = manifest_mod.sha256_file(
+        os.path.join(config.MODELS_DIR, "pca_v_seed42.joblib"))
+    mf["thresholds"]["PCA(V-only)"] = tau_pca_v
+    mf["pca"]["reload_consistency"] = pca_reload_ok
 
     # ---------------- 实验 7：分数融合（优化方案 §四.3） ----------------
     log("实验 7 分数融合：rank 归一化等权平均（各组件分数在验证/测试集内各自归一化）")

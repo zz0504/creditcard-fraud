@@ -85,11 +85,12 @@ def select_lof_neighbors(Xn_ref: np.ndarray, Xva: np.ndarray, yva: np.ndarray,
 
 def save_package(path: str, *, model, scaler, kind: str, threshold: float,
                  config_dict: dict, train_scope: str, seed: int, log_amount: bool,
-                 val_metrics: dict, ref_indices=None) -> str:
+                 val_metrics: dict, ref_indices=None, feature_names=None) -> str:
     payload = dict(
         model=model, scaler=scaler, kind=kind, threshold=threshold,
         config=config_dict, train_scope=train_scope, seed=seed, log_amount=log_amount,
-        feature_names=features.FEATURE_COLS, val_metrics=val_metrics,
+        feature_names=list(features.FEATURE_COLS if feature_names is None else feature_names),
+        val_metrics=val_metrics,
         ref_sample_indices=(np.asarray(ref_indices) if ref_indices is not None else None),
         sklearn_version=sklearn.__version__, created_at=time.strftime("%Y-%m-%d %H:%M:%S"),
     )
