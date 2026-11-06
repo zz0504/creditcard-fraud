@@ -266,6 +266,11 @@ elif page == '交易检测':
         if ready:
             df = st.session_state.dataset
             st.success(f'数据已准备好 · {len(df):,} 笔交易')
+            entry_now = catalog.get(st.session_state.selected_model)
+            if entry_now:
+                shift_note = ui.monitor_shift(df, entry_now['pkg'])
+                if shift_note:
+                    st.warning(shift_note)
             st.caption(f'当前文件：{st.session_state.source_name} ｜ {"含真实标签，可计算检测指标" if "Class" in df else "无标签，可正常检测"}')
             preview_cols = [c for c in ['_source_row', 'Time', 'Amount', 'Class'] if c in df]
             st.dataframe(df[preview_cols].head(5).rename(columns={'_source_row': 'CSV 行号', 'Time':'相对时间', 'Amount':'金额', 'Class':'真实标签'}), hide_index=True, width='stretch')
@@ -350,6 +355,17 @@ elif page == '检测结果':
                     row_id = st.selectbox('选择 CSV 行号', subset['_source_row'].head(500).tolist())
                     row = subset.loc[subset['_source_row'] == row_id].iloc[0]
                     st.write(f'该笔异常分数为 {row.anomaly_score:.6f}，本次阈值为 {row.threshold:.6f}。')
+                    cur_entry = catalog.get(st.session_state.selected_model)
+                    if cur_entry and cur_entry['pkg']['kind'] in ('pca_recon', 'pca_whitened'):
+                        try:
+                            exp = predict.explain_row(row, cur_entry['pkg'], top_k=3)
+                            if exp:
+                                dims = '、'.join(f'{name}（标准化残差 {val:+.1f}）' for name, val in exp)
+                                verdict = '异常分数超过模型阈值，建议复核' if row.is_suspicious else '低于阈值，未标记'
+                                st.markdown(f'**检测理由**：重构偏差最大的维度为 {dims}；{verdict}。')
+                                st.caption('V1–V28 是匿名特征：以上只说明"该维度偏离正常交易的重构模式"，不代表异地消费、设备异常等真实业务原因；异常分数不是欺诈概率。')
+                        except Exception:
+                            pass
                     st.caption('匿名特征没有可还原的业务含义；以下值仅供研究对照，不能解释为具体欺诈原因。')
                     st.dataframe(pd.DataFrame({'特征':features.FEATURE_COLS,'数值':[row[c] for c in features.FEATURE_COLS]}), hide_index=True, height=220)
             else:

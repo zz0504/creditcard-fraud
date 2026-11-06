@@ -67,6 +67,26 @@ def model_label(pkg):
     return MODEL_NAMES.get(pkg['kind'], pkg['kind'].upper())
 
 
+def monitor_shift(df, pkg):
+    """输入分布监测：当前数据经模型缩放器变换后，逐特征均值/标准差偏离 0/1 的程度。
+
+    仅作"与训练分布可能不一致"的复核提示——不认定欺诈、不触发重训。
+    返回 (提示文本 or None)。判据：|mean| 中位数 > 0.3 或 std 中位数偏离 1 超过 0.5。
+    """
+    try:
+        import numpy as _np
+        cols = list(pkg['feature_names'])
+        X = predict.features.transform_contract(df, pkg['scaler'], cols, pkg.get('log_amount', True))
+        m_med = float(_np.median(_np.abs(X.mean(axis=0))))
+        s_med = float(_np.median(X.std(axis=0)))
+        if m_med > 0.3 or abs(s_med - 1.0) > 0.5:
+            return (f'提示：当前数据的特征分布与训练正常样本可能不一致（缩放后 |均值| 中位数 {m_med:.2f}、'
+                    f'标准差中位数 {s_med:.2f}，训练正常样本应接近 0/1）。结果需人工谨慎复核。')
+    except Exception:
+        return None
+    return None
+
+
 def validate_package(pkg):
     required = {'kind', 'model', 'scaler', 'threshold', 'feature_names', 'log_amount'}
     if not required.issubset(pkg):

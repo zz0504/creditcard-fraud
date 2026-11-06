@@ -110,6 +110,26 @@ def score_single(row: pd.Series | dict, pkg: dict) -> dict:
                 model_version=res["model_version"].iloc[0])
 
 
+def explain_row(row: pd.Series | dict, pkg: dict, top_k: int = 3):
+    """检测理由（仅 PCA 类模型包）：返回 top-k 标准化重构残差维度及数值。
+
+    措辞约束：V1–V28 为匿名特征，解释只说"重构偏差大"，不得引申为业务原因；
+    异常分数不解释为欺诈概率。
+    """
+    if pkg["kind"] not in ("pca_recon", "pca_whitened"):
+        return None
+    import models_extra
+    df = pd.DataFrame([row])
+    contract = list(pkg["feature_names"])
+    check_columns(df, feature_cols=contract)
+    X = features.transform_contract(df, pkg["scaler"], contract, pkg.get("log_amount", True))
+    if pkg["kind"] == "pca_whitened":
+        rstd = np.asarray(pkg["rstd"], dtype=float)
+    else:
+        rstd = np.ones(X.shape[1])
+    return models_extra.explain_recon(pkg["model"], X, rstd, contract, top_k=top_k)[0]
+
+
 def export_csv(result_df: pd.DataFrame, path: str, row_id_col: str = "input_row") -> None:
     """导出：行号、分数、可疑标记、阈值与模型版本，保证可追溯。"""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)

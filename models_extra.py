@@ -30,6 +30,20 @@ def whitened_resid_score(pca, X, rstd):
     return np.linalg.norm(R / rstd, axis=1)
 
 
+def explain_recon(pca, X, rstd, feature_names, top_k=3):
+    """检测理由：每笔交易的逐特征标准化重构残差与 top-k 偏离维度。
+
+    仅描述"匿名特征的重构偏差"，不得解释为业务原因（异地消费等）；
+    异常分数也不是欺诈概率。
+    """
+    R = (X - pca.inverse_transform(pca.transform(X))) / rstd
+    idx = np.argsort(-np.abs(R), axis=1)[:, :top_k]
+    out = []
+    for i in range(len(X)):
+        out.append([(feature_names[j], float(R[i, j])) for j in idx[i]])
+    return out
+
+
 # ---------------- HGB 监督对照 ----------------
 
 def make_hgb(max_iter=300, learning_rate=0.1, seed=42) -> HistGradientBoostingClassifier:

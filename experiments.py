@@ -830,6 +830,35 @@ def _run():
                              "budget_union": df_union.to_dict(orient="records"),
                              "note": "组合仅作并集上限分析（非可部署融合）；是否融合取决于错误互补程度，规则须在验证集确定"}
 
+    # ---------------- 实验 19：训练数据量-成本曲线（只读审查第三轮建议） ----------------
+    log("实验 19 数据量-成本：正常训练样本 {5k,20k,50k,全量} × PCA(n=26)，看 AP 是否饱和与耗时")
+    import pickle as _pk
+    scale_rows = []
+    for n_sub in (5000, 20000, 50000, None):
+        if n_sub is None:
+            sel_s = all_normal_pos if 'all_normal_pos' in dir() else np.where(normal_mask)[0]
+        else:
+            rng_s = np.random.default_rng(300)
+            sel_s = rng_s.choice(np.where(normal_mask)[0], size=n_sub, replace=False)
+        Xv_all_tr = scaler_v.transform(train_df.loc[train_df.index[sel_s], data.V_COLS].to_numpy(dtype=float))
+        t0 = time.perf_counter()
+        pca_s = PCA(n_components=26, random_state=config.SEEDS[0]).fit(Xv_all_tr)
+        fit_s = time.perf_counter() - t0
+        rstd_s = models_extra.fit_whitened_resid(pca_s, Xv_all_tr)
+        sv_s = models_extra.whitened_resid_score(pca_s, Xv_va, rstd_s)
+        st_s = models_extra.whitened_resid_score(pca_s, Xv_te, rstd_s)
+        tau_s = evaluate.f2_threshold(yva, sv_s)
+        m_s = evaluate.metrics_at(yte, st_s, tau_s)
+        size_kb = round(len(_pk.dumps(pca_s)) / 1024, 1)
+        scale_rows.append(dict(n_train=len(sel_s), fit_sec=round(fit_s, 2), model_kb=size_kb,
+                               val_ap=evaluate.ap(yva, sv_s), test_ap=evaluate.ap(yte, st_s),
+                               precision=m_s["precision"], recall=m_s["recall"], F2=m_s["F2"]))
+        log(f"  n={len(sel_s):,}: testAP={scale_rows[-1]['test_ap']:.4f}, fit {fit_s:.2f}s, 模型 {size_kb}KB")
+    df_scale = pd.DataFrame(scale_rows)
+    log("\n" + df_scale.to_string(index=False))
+    mf["data_scaling"] = {"rows": df_scale.to_dict(orient="records"),
+                          "note": "子样本 seed=300 预注册；模型大小为 PCA 对象序列化字节数"}
+
     # ---------------- 一致性校验：逐条 vs 批量 ----------------
     pkg = predict.load_model(os.path.join(stage, "if_full_seed42.joblib"))
     sample = test_df.sample(200, random_state=0)
@@ -870,6 +899,7 @@ def _run():
     df_comp.to_csv(os.path.join(res_dir, "fn_complementarity.csv"), index=False)
     df_jac.to_csv(os.path.join(res_dir, "fp_jaccard.csv"), index=False)
     df_union.to_csv(os.path.join(res_dir, "budget_union.csv"), index=False)
+    df_scale.to_csv(os.path.join(res_dir, "data_scaling.csv"), index=False)
 
     mf["timing"]["total_sec"] = round(time.perf_counter() - t_start, 2)
     mf["algo_comparison"] = df_main[["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
@@ -882,7 +912,7 @@ def _run():
                   df_wilson, df_segments, df_freeze, verdict,
                   df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v,
                   df_fair, fair_verdict, df_seg_pca,
-                  df_poll, df_comp, df_union)
+                  df_poll, df_comp, df_union, df_scale)
 
     # ---------------- 全部落盘完成 → 最后才发布默认模型（保护闭合） ----------------
     # 发布置于 summary/manifest 之后：任何后续步骤失败时 run 标 failed，
@@ -940,7 +970,7 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
                   df_fusion, df_few, few_summary, df_wilson, df_segments, df_freeze, fz_verdict,
                   df_pca_deep, df_ae, df_hgb, df_budget, ae_vs_pca, best_nc_v,
                   df_fair, fair_verdict, df_seg_pca,
-                  df_poll, df_comp, df_union):
+                  df_poll, df_comp, df_union, df_scale):
     lines = [
         "# 实验汇总（真实运行输出，v1.1）", "",
         f"- run_id: `{run_id}`（完整 manifest 见 manifest.json）",
@@ -998,6 +1028,8 @@ def write_summary(run_dir, d, df_main, df_tr, df_amt, df_th, df_seeds, seed_summ
         "## 实验 18 误报漏报互补（FN 互补矩阵 + 同预算并集增益；先证明互补再谈融合）",
         df_comp.to_markdown(index=False), "",
         df_union.to_markdown(index=False), "",
+        "## 实验 19 数据量-成本曲线（PCA n=26：AP 饱和性与耗时/模型大小）",
+        df_scale.to_markdown(index=False), "",
         "提升归因（实验 11）：0.695→0.725 来自独立选维（n=24→26），再 +0.002 来自逐特征残差标准化；"
         "标准化的'白化'表述不准确——仅除以各坐标训练标准差，未消除残差间相关性。", "",
         f"- 逐条 vs 批量评分一致性: {consistency}", "",
