@@ -201,7 +201,10 @@ def publish_models(run_dir, run_id: str, models_dir: str) -> list[str]:
                 json.dump(record, f, ensure_ascii=False, indent=2)
         except OSError as exc:  # 无凭据的发布不可回滚，按发布失败恢复
             log(f"发布记录写入失败（{exc}）：恢复发布前整组版本…")
-            restore_pre_publish_state(run_dir, run_id, models_dir, names, [bak_dir],
+            # 此时旧包可能已全部/部分归档（备份目录已移空），必须从归档+备份
+            # 双源查找——只查备份会把已归档的旧包误判为"发布前不存在"而移出。
+            restore_pre_publish_state(run_dir, run_id, models_dir, names,
+                                      [archive_dir, bak_dir],
                                       trigger="record_write_failed")
             raise
     finally:
@@ -218,8 +221,9 @@ def rollback_publish(run_dir, run_id: str, models_dir: str):
     登记实际发布的文件集合与备份位置（归档目录、备份目录按序查找，覆盖首次
     发布无归档、归档半途失败等场景）。没有记录说明发布从未完成——models/
     的状态由 publish_models 的内部恢复负责，本函数拒绝执行任何操作，避免把
-    "没有凭据"误判为"发布前没有该模型"。回滚成功后删除发布记录；重复调用
-    会被拒绝（凭据一次性消费）。
+    "没有凭据"误判为"发布前没有该模型"。回滚成功后发布记录改名为
+    publish_record.consumed.json 留证（只挪不删）；重复调用会被拒绝（凭据
+    一次性消费）。
     """
     record_path = os.path.join(run_dir, "publish_record.json")
     if not os.path.exists(record_path):
@@ -233,7 +237,8 @@ def rollback_publish(run_dir, run_id: str, models_dir: str):
     log(f"发布后失败：按发布记录回滚 {len(names)} 个包（来源 {' → '.join(sources)}）…")
     restore_pre_publish_state(run_dir, run_id, models_dir, names, sources,
                               trigger="post_publish_failed")
-    os.remove(record_path)   # 记录一次性消费；恢复失败时保留以便重试
+    consumed = os.path.join(run_dir, "publish_record.consumed.json")
+    os.replace(record_path, consumed)   # 凭据一次性消费；留证不直接删除
 
 
 def mark_completed(run_dir):

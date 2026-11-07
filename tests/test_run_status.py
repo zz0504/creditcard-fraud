@@ -345,6 +345,7 @@ class TestRollbackChainGuards(unittest.TestCase):
         self.assertEqual(list(fresh.glob("*.joblib")), [])       # 新包不残留
         kept = sorted(p.name for p in (run_dir / "rolled_back").glob("*.joblib"))
         self.assertEqual(kept, ["lof_20k_seed42.joblib", "lr_seed42.joblib"])  # 留证未删除
+        self.assertTrue((run_dir / "publish_record.consumed.json").exists())  # 记录归档留证
         with self.assertRaises(RuntimeError):
             experiments.rollback_publish(run_dir, run_id, fresh)  # 记录一次性消费
 
@@ -357,6 +358,88 @@ class TestRollbackChainGuards(unittest.TestCase):
         self.assertEqual(_snapshot(self.models_dir), self.pre)
         self.assertFalse((self.models_dir / "extra_seed42.joblib").exists())
         self.assertTrue((self.run_dir / "rolled_back" / "extra_seed42.joblib").exists())
+
+
+class TestRecordWriteFailure(unittest.TestCase):
+    """publish_record.json 写入失败的恢复：旧包可能已全部/部分归档（备份目录已移空），
+    恢复必须从归档+备份双源查找，只查备份会把旧包误判为新增而移出 models/。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="recfail_")
+        self.base = Path(self.tmp)
+        self.models_dir = self.base / "models"
+        self.models_dir.mkdir()
+        _fake_pkg(self.models_dir / "lof_20k_seed42.joblib", "OLD-LOF")
+        _fake_pkg(self.models_dir / "lr_seed42.joblib", "OLD-LR")
+        self.pre = _snapshot(self.models_dir)
+        self.run_dir = self.base / "runs" / "20261107_rec"
+        self.stage = Path(experiments.stage_models_dir(str(self.run_dir)))
+        _fake_pkg(self.stage / "lof_20k_seed42.joblib", "NEW-LOF")
+        _fake_pkg(self.stage / "lr_seed42.joblib", "NEW-LR")
+        self.injected = {"n": 0}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _fail_record_write(self):
+        """只拦截 publish_record.json 的写入（其他 open 调用照常），并计数注入次数。"""
+        import builtins
+        real_open = builtins.open
+        test = self
+        def flaky_open(file, mode="r", *args, **kwargs):
+            if "w" in mode and str(file).endswith("publish_record.json"):
+                test.injected["n"] += 1
+                raise OSError("注入的发布记录写失败")
+            return real_open(file, mode, *args, **kwargs)
+        return unittest.mock.patch("builtins.open", side_effect=flaky_open)
+
+    def test_k1_record_failure_after_full_archive_restores_from_archive(self):
+        """全部归档后（备份目录已移空）记录写失败：旧包从归档恢复，models/ 不缺包。"""
+        with self._fail_record_write():
+            with self.assertRaises(OSError):
+                experiments.publish_models(self.run_dir, "20261107_rec", self.models_dir)
+        self.assertEqual(self.injected["n"], 1, "故障必须实际注入一次")
+        self.assertEqual(_snapshot(self.models_dir), self.pre)   # 旧包整组恢复
+        # 归档副本仍在（copyfile 恢复不动归档），留证可回溯
+        arch = self.models_dir / "archive" / "20261107_rec"
+        self.assertEqual(sorted(p.name for p in arch.glob("*.joblib")),
+                         ["lof_20k_seed42.joblib", "lr_seed42.joblib"])
+
+    def test_k2_record_failure_after_partial_archive_restores_dual_source(self):
+        """半归档后记录写失败：已归档的从归档恢复，留在备份的从备份恢复。"""
+        real_replace = os.replace
+        arch_moves = {"n": 0}
+        def flaky_replace(src, dst):
+            if "archive" in str(dst):
+                arch_moves["n"] += 1
+                if arch_moves["n"] == 2:   # 第二个包归档 move 失败 → 留在备份目录
+                    raise OSError("注入的归档失败")
+            return real_replace(src, dst)
+        with unittest.mock.patch("os.replace", side_effect=flaky_replace):
+            with self._fail_record_write():
+                with self.assertRaises(OSError):
+                    experiments.publish_models(self.run_dir, "20261107_rec", self.models_dir)
+        self.assertEqual(self.injected["n"], 1, "故障必须实际注入一次")
+        self.assertEqual(_snapshot(self.models_dir), self.pre)   # 双源整组恢复
+        self.assertEqual((self.models_dir / "rolled_back").exists(), False)
+
+    def test_k3_record_failure_on_first_publish_keeps_models_empty(self):
+        """首次发布（无旧包、归档与备份皆空）记录写失败：新包全部移入 rolled_back/
+        留证，models/ 回到空（不残留任何包）。"""
+        fresh = self.base / "models_fresh"
+        fresh.mkdir()
+        run_id = "20261107_rec_first"
+        run_dir = self.base / "runs" / run_id
+        stage = Path(experiments.stage_models_dir(str(run_dir)))
+        _fake_pkg(stage / "lof_20k_seed42.joblib", "FIRST-LOF")
+        _fake_pkg(stage / "lr_seed42.joblib", "FIRST-LR")
+        with self._fail_record_write():
+            with self.assertRaises(OSError):
+                experiments.publish_models(run_dir, run_id, fresh)
+        self.assertEqual(self.injected["n"], 1, "故障必须实际注入一次")
+        self.assertEqual(list(fresh.glob("*.joblib")), [])       # 新包不残留
+        kept = sorted(p.name for p in (run_dir / "rolled_back").glob("*.joblib"))
+        self.assertEqual(kept, ["lof_20k_seed42.joblib", "lr_seed42.joblib"])  # 留证未删除
 
 
 if __name__ == "__main__":

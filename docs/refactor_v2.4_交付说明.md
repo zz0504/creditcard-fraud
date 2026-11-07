@@ -21,12 +21,12 @@ data → features → train / models_extra → evaluate → predict → ui_logic
 |---|---|---|
 | 全部实验指标 | `SKIP_PUBLISH=1` 完整跑 run `20261107_104242_5b66d24c` 与冻结 run `20261106_201533_b7e883d6` 的 **27 个共同 CSV**（1,595 个比较单元格）全量数值列比对 | **零差异**；差异仅 fit_sec/predict_sec 等计时列（机器噪声）。旧目录第 28 表 `pollution_stability.csv` 是早期补证文件，不在当前保存集合内，不声称"28 份全部复现" |
 | 未重训/未覆盖 | SKIP_PUBLISH 开关（注意：该开关**仍执行完整训练**，只跳过发布；"未触碰"仅指默认模型与历史结果） | 默认模型与历史结果未触碰 |
-| SKIP_PUBLISH 状态 | 完成时 status 保持 running 并写入 `experiments_done=true / publish=skipped` 标记 | running 在此表示未经过发布确认，**不代表程序仍在执行** |
+| SKIP_PUBLISH 状态 | 完成时 status 保持 running 并写入 `experiments_done=true / publish=skipped` 标记（v2.5.1 起的新行为；此前历史 run 的 status.json 仅含 status/updated_at，无此标记） | running 在此表示未经过发布确认，**不代表程序仍在执行** |
 | 入口与加载 | import 15 模块 + 现有模型包加载 | OK，无副作用（无新增 run 目录） |
 | 结构五项 | 循环导入 / import 副作用 / 跨模块同名函数 / 核心模块 streamlit 依赖 / globals()·locals() | 全部通过 |
-| 回归 | **八套**测试（正确性 18 / PCA·AE 契约 10 / 标准化 PCA 4 / 稳健 PCA 3 / run 状态+发布 17 / 前端 8 / 评估协议 6 / 融合冻结 3） | 全绿 |
+| 回归 | **八套**测试（正确性 18 / PCA·AE 契约 10 / 标准化 PCA 4 / 稳健 PCA 3 / run 状态+发布 20 / 前端 8 / 评估协议 6 / 融合冻结 3） | 全绿 |
 
-## 3. 发布故障测试（12 项，哈希级验收）
+## 3. 发布故障测试（15 项，哈希级验收）
 
 每个用例以"发布前 models/ 快照（文件名 → SHA-256）"比对恢复后状态，不依赖状态文字：
 
@@ -44,8 +44,11 @@ data → features → train / models_extra → evaluate → predict → ui_logic
 | G3 | 归档半途失败 + manifest 失败 | 按发布记录从归档/备份双源完整恢复；测试按目标归档操作计数并断言故障实际注入 1 次 ✓ |
 | H1 | **首次发布**（无旧包无归档）后 manifest 失败 | 按发布记录回滚，新包全部移入 `rolled_back/` 留证，不残留 ✓ |
 | H2 | 暂存目录多出**第五个包**后发布失败 | 发布与回滚均按实际集合执行，额外包不残留 ✓ |
+| K1 | **全部归档后**发布记录写失败 | 旧包从归档恢复（备份已移空），models/ 不缺包，归档副本保留 ✓ |
+| K2 | **半归档后**发布记录写失败 | 已归档的从归档、留在备份的从备份双源恢复，无误判新增 ✓ |
+| K3 | **首次发布**且记录写失败 | 新包全部移入 `rolled_back/` 留证，models/ 回到空 ✓ |
 
-发布凭据机制：`publish_models` 切换完成后写 run 目录 `publish_record.json`（实际发布集合、发布前已存在名字、归档与备份位置），成功返回当且仅当凭据落盘；`rollback_publish` 只认凭据不猜状态——"归档不存在"不再被当作"没有发生发布"。能力表述：逐文件 `os.replace` 属**异常恢复**而非原子整组发布，切换期间并发读取可能短暂看到混合版本（run_lifecycle 模块 docstring 明示）。
+发布凭据机制：`publish_models` 切换完成后写 run 目录 `publish_record.json`（实际发布集合、发布前已存在名字、归档与备份位置），成功返回当且仅当凭据落盘；**记录写失败时从归档+备份双源恢复**（旧包可能已全部/部分归档，备份目录已移空，只查备份会把旧包误判为新增）；`rollback_publish` 只认凭据不猜状态——"归档不存在"不再被当作"没有发生发布"，回滚成功后记录改名为 `publish_record.consumed.json` 留证（只挪不删）。能力表述：逐文件 `os.replace` 属**异常恢复**而非原子整组发布，切换期间并发读取可能短暂看到混合版本（run_lifecycle 模块 docstring 明示）。
 
 ## 4. 表达清理
 
@@ -71,5 +74,6 @@ data → features → train / models_extra → evaluate → predict → ui_logic
 | R3 交付 | README 重写 + 本文档 | 文档与实现一致 | 人工核对数字与 run 对应 |
 | v2.5 | 恢复计算基线（rank 公式/frozen side/少标签种子/few_label 列）+ 调用链修复 + manifest 补 6 模块 SHA | 重构不得改变计算 | 27 CSV 除计时列零差异；G1–G3 哈希级 |
 | v2.5.1 | 发布记录凭据（首发布/额外包可回滚、删除改留证）+ G3 注入计数修复 + H1/H2 边界测试 + 文档口径收口 + 源码方案编号注释清理 + manifest 自身 SHA | 发布边界遗漏、失效绿灯、文档与实现不符 | 12 项发布用例全绿 + 八套回归 |
+| v2.5.2 | 发布记录写失败分支改归档+备份双源恢复（K1–K3 三场景哈希级测试）；rollback 的记录消费由删除改为改名 `publish_record.consumed.json` 留证 | 全部归档后记录写失败会把旧包误判为新增、默认目录缺模型 | run_status 20 用例全绿 + 八套回归 |
 
-本轮未改任何算法、数据划分、参数、评分与阈值规则；未提交/推送（待确认）。
+本轮未改任何算法、数据划分、参数、评分与阈值规则；各轮改动已随对应 commit 提交并推送（见 git log）。
