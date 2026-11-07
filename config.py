@@ -10,7 +10,7 @@ MODELS_DIR = os.path.join(BASE_DIR, "models")
 OUTPUTS_DIR = os.path.join(BASE_DIR, "outputs")
 RESULTS_DIR = os.path.join(OUTPUTS_DIR, "results")
 FIGURES_DIR = os.path.join(OUTPUTS_DIR, "figures")
-RUNS_DIR = os.path.join(OUTPUTS_DIR, "runs")   # v1.1：每次实验的独立 run 目录（含 manifest.json）
+RUNS_DIR = os.path.join(OUTPUTS_DIR, "runs")   # 每次实验的独立 run 目录（含 manifest.json）
 DB_PATH = os.path.join(BASE_DIR, "app.db")
 
 # 固定时间边界（策划案：去重后 Time 不跨集合）

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""白化残差 PCA 包回归测试（实验 11 接入，只读审查 2026-11-06 方向）。"""
+"""残差标准化 PCA 包回归测试（实验 11 接入）。"""
 
 import unittest
 
@@ -55,7 +55,7 @@ class TestWhitenedPca(unittest.TestCase):
 
     def test_ui_accepts_whitened_kind(self):
         ui.validate_package(self.pkg)
-        self.assertEqual(ui.MODEL_NAMES["pca_whitened"], "白化残差 PCA · 仅V特征")
+        self.assertEqual(ui.MODEL_NAMES["pca_whitened"], "残差标准化 PCA · 仅V特征")
 
 
 if __name__ == "__main__":

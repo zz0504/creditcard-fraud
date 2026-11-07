@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""run 状态机回归测试（策划书 2026-11-05 §四方向四）。
+"""run 状态机回归测试。
 
 验收条款：
 - 实验运行有 running / completed / failed 三种状态，写 status.json；
@@ -216,13 +216,15 @@ class TestPublishFailurePaths(unittest.TestCase):
                 experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
         self._assert_restored()  # 快照不含 brand_new → 不存在即恢复
         self.assertFalse((self.models_dir / "brand_new_seed42.joblib").exists())
+        self.assertTrue((self.run_dir / "rolled_back" / "brand_new_seed42.joblib").exists())  # 留证未删除
 
     def test_f5_manifest_failure_rolls_back_from_archive(self):
-        """发布成功后 manifest 写失败：从归档回滚发布前整组。"""
+        """发布成功后 manifest 写失败：按发布记录从归档回滚发布前整组。"""
         published = experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
         after_publish = _snapshot(self.models_dir)
         self.assertNotEqual(after_publish, self.pre)
-        experiments.rollback_publish(self.run_dir, "20261107_fx", self.models_dir, published)
+        self.assertEqual(len(published), 1)
+        experiments.rollback_publish(self.run_dir, "20261107_fx", self.models_dir)
         self._assert_restored()
 
     def test_f6_restore_failure_records_incomplete_log(self):
@@ -251,16 +253,16 @@ class TestPublishFailurePaths(unittest.TestCase):
         self.assertIn("INCOMPLETE", [r.get("action") for r in entry["items"]])
 
     def test_f7_completed_write_failure_semantics(self):
-        """completed 写失败由调用方回滚：此处验证 rollback 幂等后 models 可恢复。"""
-        published = experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
-        # 模拟 completed 写失败后的调用方行为：从归档回滚
-        experiments.rollback_publish(self.run_dir, "20261107_fx", self.models_dir, published)
+        """completed 写失败由调用方回滚：此处验证 rollback 后 models 可恢复。"""
+        experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
+        # 模拟 completed 写失败后的调用方行为：按发布记录回滚
+        experiments.rollback_publish(self.run_dir, "20261107_fx", self.models_dir)
         self._assert_restored()
 
 
 
 class TestRollbackChainGuards(unittest.TestCase):
-    """审查复现的三条发布调用链失败路径（v2.5 修复后必须全部安全）。"""
+    """发布调用链与发布边界的失败路径防护（每条路径哈希级验收）。"""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="rbchain_")
@@ -278,18 +280,17 @@ class TestRollbackChainGuards(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_g1_no_archive_rollback_refuses_and_keeps_models(self):
-        """试载失败（归档不存在）后误调 rollback：拒绝执行且不删任何默认包。"""
+    def test_g1_no_record_rollback_refuses_and_keeps_models(self):
+        """试载失败（发布未完成、无发布记录）后误调 rollback：拒绝执行且不删任何默认包。"""
         (self.stage / "if_full_seed42.joblib").write_bytes(b"bad")
         with self.assertRaises(Exception):
             experiments.publish_models(self.run_dir, "20261107_guard", self.models_dir)
         with self.assertRaises(RuntimeError):
-            experiments.rollback_publish(self.run_dir, "20261107_guard",
-                                         self.models_dir, ["lof_20k_seed42.joblib"])
-        self.assertEqual(_snapshot(self.models_dir), self.pre)  # 四包全在（此处两包）
+            experiments.rollback_publish(self.run_dir, "20261107_guard", self.models_dir)
+        self.assertEqual(_snapshot(self.models_dir), self.pre)
 
     def test_g2_inner_recovery_not_undone_by_outer_rollback(self):
-        """切换失败：内层已恢复整组旧版；外层 rollback（无归档）被拒绝，旧版不被移除。"""
+        """切换失败：内层已恢复整组旧版；外层 rollback（无发布记录）被拒绝，旧版不被移除。"""
         import unittest.mock as mock
         real = os.replace
         calls = {"n": 0}
@@ -303,26 +304,59 @@ class TestRollbackChainGuards(unittest.TestCase):
                 experiments.publish_models(self.run_dir, "20261107_guard", self.models_dir)
         self.assertEqual(_snapshot(self.models_dir), self.pre)  # 内层恢复成功
         with self.assertRaises(RuntimeError):
-            experiments.rollback_publish(self.run_dir, "20261107_guard", self.models_dir,
-                                         ["lof_20k_seed42.joblib", "lr_seed42.joblib"])
+            experiments.rollback_publish(self.run_dir, "20261107_guard", self.models_dir)
         self.assertEqual(_snapshot(self.models_dir), self.pre)  # 未被重复回滚移除
 
-    def test_g3_partial_archive_filled_from_backup_before_rollback(self):
-        """归档半途失败（归档缺一个名字）+ manifest 失败：从保留备份补齐后完整恢复。"""
+    def test_g3_partial_archive_restored_from_dual_sources(self):
+        """归档半途失败（部分包留在备份目录）+ manifest 失败：按发布记录双源完整恢复。"""
         import unittest.mock as mock
         real = os.replace
-        calls = {"n": 0}
+        arch_moves = {"n": 0}     # 只统计归档阶段的 move，切换消耗不再干扰计数
+        injected = {"n": 0}
         def flaky_archive(src, dst):
-            calls["n"] += 1
-            if "archive" in str(dst) and calls["n"] == 2:  # 第二个包归档 move 失败
-                raise OSError("注入的归档失败")
+            if "archive" in str(dst):
+                arch_moves["n"] += 1
+                if arch_moves["n"] == 2:  # 第二个包归档 move 失败
+                    injected["n"] += 1
+                    raise OSError("注入的归档失败")
             return real(src, dst)
         with mock.patch("os.replace", side_effect=flaky_archive):
             experiments.publish_models(self.run_dir, "20261107_guard", self.models_dir)
+        self.assertEqual(injected["n"], 1, "故障必须实际注入一次，绿灯才有效")
+        self.assertEqual(arch_moves["n"], 2)
         # 模拟 manifest 写失败触发外层回滚
-        experiments.rollback_publish(self.run_dir, "20261107_guard", self.models_dir,
-                                     ["lof_20k_seed42.joblib", "lr_seed42.joblib"])
+        experiments.rollback_publish(self.run_dir, "20261107_guard", self.models_dir)
         self.assertEqual(_snapshot(self.models_dir), self.pre)
+
+    def test_h1_first_publish_no_old_models_rollback_removes_new(self):
+        """首次发布（models/ 原本为空、无旧归档）：发布后失败仍可回滚，新包全部
+        移出 models/ 并留证于 run 目录 rolled_back/，不直接删除。"""
+        fresh = self.base / "models_fresh"
+        fresh.mkdir()
+        run_id = "20261107_first"
+        run_dir = self.base / "runs" / run_id
+        stage = Path(experiments.stage_models_dir(str(run_dir)))
+        _fake_pkg(stage / "lof_20k_seed42.joblib", "FIRST-LOF")
+        _fake_pkg(stage / "lr_seed42.joblib", "FIRST-LR")
+        experiments.publish_models(run_dir, run_id, fresh)
+        self.assertEqual(len(list(fresh.glob("*.joblib"))), 2)   # 新包已成默认
+        self.assertFalse((fresh / "archive").exists())           # 首次发布无旧包可归档
+        experiments.rollback_publish(run_dir, run_id, fresh)
+        self.assertEqual(list(fresh.glob("*.joblib")), [])       # 新包不残留
+        kept = sorted(p.name for p in (run_dir / "rolled_back").glob("*.joblib"))
+        self.assertEqual(kept, ["lof_20k_seed42.joblib", "lr_seed42.joblib"])  # 留证未删除
+        with self.assertRaises(RuntimeError):
+            experiments.rollback_publish(run_dir, run_id, fresh)  # 记录一次性消费
+
+    def test_h2_extra_package_in_stage_rolled_back_by_actual_set(self):
+        """暂存目录多出第五个包：发布与回滚都按实际集合执行，额外包不残留。"""
+        _fake_pkg(self.stage / "extra_seed42.joblib", "NEW-EXTRA")
+        experiments.publish_models(self.run_dir, "20261107_guard", self.models_dir)
+        self.assertTrue((self.models_dir / "extra_seed42.joblib").exists())
+        experiments.rollback_publish(self.run_dir, "20261107_guard", self.models_dir)
+        self.assertEqual(_snapshot(self.models_dir), self.pre)
+        self.assertFalse((self.models_dir / "extra_seed42.joblib").exists())
+        self.assertTrue((self.run_dir / "rolled_back" / "extra_seed42.joblib").exists())
 
 
 if __name__ == "__main__":

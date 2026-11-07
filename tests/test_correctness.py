@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""回归测试（正确性）—— 优化方案 §二 的反例与边界条件。
+"""回归测试（正确性）—— 阈值规则反例与数据边界条件。
 
 运行：.venv/bin/python tests/test_correctness.py
 覆盖：
@@ -30,7 +30,7 @@ def assert_eq(actual, expected, label):
 # ---------------- 1. f2_threshold ----------------
 
 def test_f2_threshold_tie_groups():
-    """方案 §二.1 反例：y=[1,1,0×9]，score=[2,1×10] → 应返回 2.0。"""
+    """同分组反例：y=[1,1,0×9]，score=[2,1×10] → 应返回 2.0。"""
     y = np.array([1, 1, 0, 0, 0, 0, 0, 0, 0, 0])
     score = np.array([2, 1, 1, 1, 1, 1, 1, 1, 1, 1])
     assert_eq(evaluate.f2_threshold(y, score), 2.0, "同分组反例阈值")

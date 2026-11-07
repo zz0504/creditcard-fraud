@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """特征流程（features.py）：V1-V28 + Amount 共 29 个输入，log1p + RobustScaler。
 
-纪律（任务书 §4.2 / 策划案 §三.3）：
+纪律：
 - 所有需要学习参数的预处理只在允许的训练数据上 fit，验证/测试/新数据只 transform；
 - 训练与预测共用同一函数，推理时不得重新 fit；
 - 特征清单、log 开关、缩放器随模型包一起版本化保存。
@@ -33,7 +33,7 @@ def transform(df: pd.DataFrame, scaler: RobustScaler, log_amount: bool = True) -
     return scaler.transform(build_X(df, log_amount=log_amount))
 
 
-# ---------------- 特征契约（策划书 2026-11-05 §四方向一） ----------------
+# ---------------- 特征契约 ----------------
 
 def build_X_contract(df: pd.DataFrame, feature_names, log_amount: bool = True) -> pd.DataFrame:
     """按模型包声明的特征契约构建输入列；契约外列不参与，Amount 在契约内才做 log1p。"""

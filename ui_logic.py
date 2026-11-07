@@ -14,7 +14,7 @@ import predict
 
 MODEL_NAMES = {'lof': 'LOF · 局部离群因子', 'if': '孤立森林', 'iforest': '孤立森林',
                'lr': '逻辑回归 · 监督参照', 'pca_recon': 'PCA 重构误差 · 仅V特征',
-               'pca_whitened': '白化残差 PCA · 仅V特征'}
+               'pca_whitened': '残差标准化 PCA · 仅V特征'}
 
 
 def digest_bytes(raw):

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """评估（evaluate.py）：AP、P/R/F1/F2、误报率、混淆矩阵、PR 曲线与 F2 阈值规则。
 
-约定（任务书 §4.5 / 策划案 §五）：
+约定：
 - 排序质量用 average_precision_score 的 AP 衡量；若另算梯形积分 PR-AUC 须单独注明；
 - 判定规则固定 score >= threshold；无告警时精确率按 0 处理；
 - 阈值在验证集按 F2 = 5PR/(4P+R) 最大选取，并列先取误报更少者，再取较高阈值。
@@ -62,7 +62,7 @@ def metrics_at(y, score, tau) -> dict:
 
 
 def f2_threshold(y, score) -> float:
-    """验证集 F2 最大阈值（v1.1：按完整同分组计算，向量化 O(n log n)）。
+    """验证集 F2 最大阈值（按完整同分组计算，向量化 O(n log n)）。
 
     候选 = 每个唯一分数值（按 score >= tau 实际命中的整组计 TP/FP）
          + "不发告警"候选（F2=0、FP=0，n_pos>0 时不可能胜出，仅为规则完备）。
@@ -116,7 +116,7 @@ def pr_curve_points(y, score):
 
 
 def alert_rate_curve(y, score, rates=(0.001, 0.002, 0.005, 0.01, 0.02, 0.05)) -> list[dict]:
-    """每万笔告警量与召回/精确率的关系（v1.1：报告实际告警数）。
+    """每万笔告警量与召回/精确率的关系（报告实际告警数）。
 
     k = round(n*rate) 位置截断后，同分记录会整组命中，实际告警数可超过 k。
     本曲线是限额筛选（Top-K）视角，不等价于单笔 score>=tau 的阈值判定。
@@ -149,7 +149,7 @@ def trapz_pr_auc(y, score) -> float:
     return float(trapz(p[::-1], r[::-1]))
 
 
-# ---------------- 评估协议增强（策划书 2026-11-05 §四方向三） ----------------
+# ---------------- 评估协议增强 ----------------
 
 def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     """二项比例的 Wilson 95% 区间（默认 z=1.96）。

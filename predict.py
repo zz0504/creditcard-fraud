@@ -4,10 +4,9 @@
 纪律：推理只调用 transform 与评分函数，不重新 fit 缩放器；
 同一模型包下逐条与批量评分结果一致（experiments.py 中有校验）。
 
-v1.1：
-- check_columns 增加 Amount 非负、Class（存在时）0/1 校验；
-- 新增 apply_threshold：对已评分结果原子更新 threshold 与 is_suspicious，
-  界面调阈值、图表、导出与运行记录引用同一结果对象，不再重复评分。
+check_columns 校验 Amount 非负、Class（存在时）0/1；apply_threshold 对已评分
+结果原子更新 threshold 与 is_suspicious——界面调阈值、图表、导出与运行记录
+引用同一结果对象，不重复评分。
 """
 
 import os
@@ -73,7 +72,7 @@ def score_dataframe(df: pd.DataFrame, pkg: dict, threshold: float | None = None)
     elif pkg["kind"] == "pca_whitened":
         import models_extra
         if "rstd" not in pkg:
-            raise ValueError("白化 PCA 包缺少 rstd（各维残差标准差），无法评分")
+            raise ValueError("残差标准化 PCA 包缺少 rstd（各维残差标准差），无法评分")
         scores = models_extra.whitened_resid_score(pkg["model"], X, np.asarray(pkg["rstd"], dtype=float))
     elif pkg["kind"] == "lr":
         scores = pkg["model"].predict_proba(X)[:, 1]

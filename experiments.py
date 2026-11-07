@@ -6,7 +6,8 @@
   → 一致性校验 → 图表/CSV/summary/manifest 全部落盘 → 最后才发布默认模型
   → manifest 补写模型哈希 → status=completed。
 发布或 manifest 写入失败时按整组回滚（见 run_lifecycle），models/ 不会停留在
-半新半旧状态；status=failed 的 run 不会成为默认模型来源。
+半新半旧状态；status=failed 的 run 不会成为默认模型来源。发布完成以 run 目录
+publish_record.json 为凭据，回滚按记录的实际集合与备份位置执行。
 
 环境变量 SKIP_PUBLISH=1：完整执行实验与落盘但不切换默认模型（等价性验证用）。
 
@@ -345,13 +346,13 @@ def _run():
                            f"PCA重载={baselines.reload_consistency}/{deep.reload_consistency}），"
                            "默认模型保持未切换")
     if os.environ.get("SKIP_PUBLISH") == "1":
-        log("SKIP_PUBLISH=1：实验与落盘完成，不切换默认模型（status 保持 running）")
+        log("SKIP_PUBLISH=1：实验与落盘完成，不切换默认模型（status 保持 running 并写跳过标记）")
+        run_lifecycle.mark_publish_skipped(run_dir)
         return
-    pkg_names = ("if_full_seed42.joblib", "lof_20k_seed42.joblib", "lr_seed42.joblib",
-                 "pca_v_seed42.joblib")
     # publish_models 失败时其内部已按发布前整组恢复，此处不重复回滚；
-    # 外层 rollback 仅用于"发布已成功、后续 manifest/completed 写入失败"的场景
-    # （此时归档必定存在）。
+    # 外层 rollback 仅用于"发布已成功、后续 manifest/completed 写入失败"的场景，
+    # 凭据为 run 目录 publish_record.json（登记实际发布集合与备份位置，覆盖
+    # 首次发布无归档、暂存目录多出额外包等场景）。
     published = publish_models(run_dir, run_id, config.MODELS_DIR)
     try:
         run_manifest["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
@@ -359,7 +360,7 @@ def _run():
         manifest_mod.save(run_manifest, os.path.join(run_dir, "manifest.json"))
         run_lifecycle.mark_completed(run_dir)   # completed 只在发布与 manifest 全部落盘后
     except Exception:
-        rollback_publish(run_dir, run_id, config.MODELS_DIR, pkg_names)
+        rollback_publish(run_dir, run_id, config.MODELS_DIR)
         raise
     log("全部结果、图表、manifest、summary 与默认模型发布均完成（status=completed）")
 

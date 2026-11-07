@@ -26,7 +26,7 @@ CSV，UTF-8，含表头。两种用途：
 
 | 用途 | 必需列 | 说明 |
 |---|---|---|
-| 界面检测 | `V1`–`V28`（数值） | PCA 类模型不需要额外列；选择 IF/LOF/LR 时还需 `Amount`（非负）。`Class`（0/1）可选，有则结果分析页显示效果指标 |
+| 界面检测 | `V1`–`V28` + `Amount` | 上传入口对所有模型统一校验这 29 列（`Amount` 非负）。仅 V 特征的 PCA 推理本身不需要金额，但界面暂不接受无 `Amount` 的文件。`Class`（0/1）可选，有则结果分析页显示效果指标 |
 | 实验训练 | `V1`–`V28` + `Time` + `Amount` + `Class` | 时间切分与去重依赖完整列 |
 
 非法输入（缺列、非数值、Amount 负值、Class 非 0/1）在入口拒绝并提示具体行。
@@ -46,7 +46,7 @@ CSV，UTF-8，含表头。两种用途：
 
 - 数据去重后按时间固定切分：train（Time≤120393，170,236 条/342 欺诈）、val（≤145233，56,744/57）、test（其余，56,746/74）；三集合时间不重叠；
 - 缩放器（RobustScaler）只在训练正常样本上拟合，验证/测试/推理只变换；
-- 参数与维数由验证集 AP 选择，阈值由验证集 F2 最大选取（同分组规则：F2 最大 → 误报最少 → 阈值最高），测试集只做一次最终评价；
+- 参数与维数由验证集 AP 选择，阈值由验证集 F2 最大选取（同分组规则：F2 最大 → 误报最少 → 阈值最高）；测试集仅用于最终结论，论文报告数字来自单一冻结 run（项目过程中的多次查看已在下文局限中声明）；
 - 半监督方法（IF/LOF/PCA/AE）与监督参照（LR/HGB）信息条件不同，不混称同一竞赛。
 
 ## 代码结构
@@ -74,12 +74,12 @@ app.py                   Streamlit 检测台（五页面）
 for t in tests/test_*.py; do PYTHONPATH=. .venv/bin/python $t; done
 ```
 
-九套：正确性 18（F2 同分组/数据边界）、PCA 契约 10、标准化 PCA 4、稳健 PCA 3、run 状态机 5 + 发布故障注入 7（哈希级验收：试载/备份/首份切换/新增名残留/manifest 回滚/恢复再失败/completed 语义）、前端契约 8、评估协议 6、融合契约、AE 契约。测试不依赖特定本地实验目录。
+八套：正确性 18（F2 同分组/数据边界）、PCA/AE 包契约 10、标准化 PCA 4、稳健 PCA 3、run 状态机 5 + 发布故障注入 7 + 发布边界防护 5（哈希级验收：试载/备份/切换/新增名/manifest 回滚/恢复再失败/首次发布/额外包/归档半途）、前端契约 8、评估协议 6、融合冻结 3。测试不依赖特定本地实验目录。
 
 ## 结果追溯与研究局限
 
-- 每次实验生成唯一 `outputs/runs/<run_id>/`：results（CSV）、figures、summary.md、manifest.json（数据/源码 SHA-256、依赖、协议、阈值、模型哈希）、status.json（running/completed/failed）；
-- 默认模型只来自 status=completed 且一致性检查通过的 run；发布失败按发布前整组恢复（`restore_log.json` 留证）；
+- 每次实验生成唯一 `outputs/runs/<run_id>/`：results（CSV）、figures、summary.md、manifest.json（数据/源码 SHA-256、依赖、协议、阈值、模型哈希）、status.json（running/completed/failed；`SKIP_PUBLISH=1` 完成时保持 running 并写跳过标记）、publish_record.json（发布凭据：实际发布集合与备份位置）；
+- 默认模型只来自 status=completed 且一致性检查通过的 run；发布失败按发布前整组恢复（`restore_log.json` 与 run 目录 `rolled_back/` 留证，不直接删除文件）；
 - 主要局限：测试集仅 74 笔欺诈（一条 ≈1.35 个召回百分点）；测试集已多次查看，后续优化属探索性研究；PCA 类方法在训练污染 0.1% 时失效（IF 稳健但精度低；迭代修剪可恢复至 0.65 但干净场景有损）；冻结融合与批次排名融合均不优于 PCA 单模型。
 
 历史模型（n=24 时代的 pca_recon 包）保存在 `models/archive/<run_id>/`，与当前默认明确区分。详细实验材料见 `codex审计/20261104-实施/`（论文修订材料、实施报告、使用说明）。

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""扩展模型（models_extra.py）：白化残差 PCA 评分、Torch 小型自编码器、HGB 监督对照。
+"""扩展模型（models_extra.py）：残差标准化 PCA 评分、Torch 小型自编码器、HGB 监督对照。
 
 纪律：
 - AE 与 PCA 使用相同数据切分、输入特征（仅 V1–V28）与训练期缩放；
@@ -15,7 +15,7 @@ from sklearn.decomposition import PCA
 from sklearn.ensemble import HistGradientBoostingClassifier
 
 
-# ---------------- 白化加权残差（PCA 深挖） ----------------
+# ---------------- 逐特征残差标准化加权（PCA 深挖） ----------------
 
 def fit_whitened_resid(pca, X_train_normal):
     """在训练正常样本上估计各维残差标准差，返回评分上下文。"""

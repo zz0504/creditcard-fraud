@@ -36,7 +36,7 @@ def _source_digests(base_dir: str) -> dict[str, str]:
                  "evaluate.py", "predict.py", "models_extra.py", "experiments.py",
                  "experiment_baselines.py", "experiment_comparisons.py",
                  "experiment_robustness.py", "experiment_reports.py",
-                 "run_lifecycle.py", "ui_logic.py", "app.py"):
+                 "run_lifecycle.py", "ui_logic.py", "app.py", "manifest.py"):
         p = os.path.join(base_dir, name)
         if os.path.exists(p):
             out[name] = sha256_file(p)

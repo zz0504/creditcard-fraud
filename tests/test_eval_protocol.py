@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""评估协议增强测试（策划书 2026-11-05 §四方向三）。"""
+"""评估协议增强测试。"""
 
 import math
 import unittest
