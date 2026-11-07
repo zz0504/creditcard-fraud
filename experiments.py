@@ -92,18 +92,23 @@ def mark_failed(run_dir, exc: Exception):
 
 
 def publish_models(run_dir, run_id: str, models_dir: str):
-    """检查通过后的整组发布：准备并验证 → 归档 → 逐个切换，失败自动回滚。
+    """检查通过后的整组发布：暂存验证 → 备份（copy）→ 逐个切换 → 归档，整组恢复单位。
 
-    整组回滚（审查第六轮）：新包先全部复制到临时目录并逐个试载验证；
-    旧整组先归档，再逐个 os.replace 切换——任一 replace 失败时，从归档恢复
-    已替换的文件（models/ 回到发布前状态）后抛错。run 内副本始终保留。
+    审查第七轮修复：
+    - 旧包先 **复制** 到备份目录（不再移动）——替换中途失败时按"整个发布前版本"
+      恢复 models/ 下全部包名（包括尚未轮到替换的），不会缺包；
+    - 全部替换成功后才把备份移入 archive/；归档失败仅告警并保留备份目录
+      （发布本身已完成，旧版副本不丢失）；
+    - 本函数不写 completed——completed 由 main() 在 manifest 落盘成功后写入，
+      避免"模型已发布但 run 标 failed"的不一致。
     """
     import joblib
     stage = os.path.join(run_dir, "models")
     names = sorted(os.listdir(stage))
     tmp_dir = os.path.join(models_dir, f".staging_{run_id}")
+    bak_dir = os.path.join(models_dir, f".backup_{run_id}")
     os.makedirs(tmp_dir, exist_ok=True)
-    replaced = []
+    os.makedirs(bak_dir, exist_ok=True)
     try:
         for f_ in names:  # 1) 准备 + 验证（可加载且含必需键）
             dst = os.path.join(tmp_dir, f_)
@@ -112,27 +117,34 @@ def publish_models(run_dir, run_id: str, models_dir: str):
             missing = {"kind", "model", "scaler", "threshold"} - set(pkg_check)
             if missing:
                 raise RuntimeError(f"暂存包 {f_} 缺少必需字段 {missing}，中止发布")
-        old = [f for f in names if os.path.exists(os.path.join(models_dir, f))]
-        archive_dir = os.path.join(models_dir, "archive", run_id)
-        if old:  # 2) 旧整组归档
-            os.makedirs(archive_dir, exist_ok=True)
-            for f_ in old:
-                os.replace(os.path.join(models_dir, f_), os.path.join(archive_dir, f_))
-            log(f"旧默认模型包已归档 → {archive_dir}")
-        try:      # 3) 逐个切换；失败则从归档回滚已替换文件
+        for f_ in names:  # 2) 备份发布前整组（copy，非移动）
+            if os.path.exists(os.path.join(models_dir, f_)):
+                shutil.copyfile(os.path.join(models_dir, f_), os.path.join(bak_dir, f_))
+        try:              # 3) 逐个切换；任一失败 → 整组恢复发布前版本
             for f_ in names:
                 os.replace(os.path.join(tmp_dir, f_), os.path.join(models_dir, f_))
-                replaced.append(f_)
         except Exception:
-            log(f"发布中途失败，回滚 {len(replaced)} 个已替换文件…")
-            for f_ in replaced:
-                if os.path.exists(os.path.join(archive_dir, f_)):
-                    os.replace(os.path.join(archive_dir, f_), os.path.join(models_dir, f_))
+            log(f"发布中途失败：按整组恢复发布前版本（{len(names)} 个）…")
+            for f_ in names:
+                if os.path.exists(os.path.join(bak_dir, f_)):
+                    shutil.copyfile(os.path.join(bak_dir, f_), os.path.join(models_dir, f_))
             raise
         log(f"检查通过：新模型包整组切换为默认（{len(names)} 个，run 内副本保留于 {stage}）")
+        archive_dir = os.path.join(models_dir, "archive", run_id)  # 4) 归档旧整组
+        try:
+            has_old = any(os.path.exists(os.path.join(bak_dir, f_)) for f_ in names)
+            if has_old:
+                os.makedirs(archive_dir, exist_ok=True)
+                for f_ in names:
+                    if os.path.exists(os.path.join(bak_dir, f_)):
+                        os.replace(os.path.join(bak_dir, f_), os.path.join(archive_dir, f_))
+                log(f"发布前模型包已归档 → {archive_dir}")
+        except OSError as exc:  # 归档失败不回滚发布，保留备份目录
+            log(f"警告：归档失败（{exc}），发布前版本保留于 {bak_dir}，请手动归档")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-    _write_status(run_dir, "completed")
+        if os.path.isdir(bak_dir) and not os.listdir(bak_dir):
+            shutil.rmtree(bak_dir, ignore_errors=True)
 
 
 def run_locked_model(name, kind, model, fit_sec, scope, seed, cfg, Xva, yva, Xte, yte, rows):
@@ -1017,6 +1029,7 @@ def _run():
         mf["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
                         for f in pkg_names}
         manifest_mod.save(mf, os.path.join(run_dir, "manifest.json"))
+        _write_status(run_dir, "completed")  # 审查第七轮：completed 在 manifest 落盘后
     else:
         raise RuntimeError(f"一致性检查未通过（逐条vs批量={consistency}；PCA重载={pca_reload_ok}），"
                            "默认模型保持未切换")

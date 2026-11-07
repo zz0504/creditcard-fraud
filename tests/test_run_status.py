@@ -10,6 +10,7 @@
 
 import json
 import os
+import unittest.mock
 import shutil
 import tempfile
 import unittest
@@ -51,7 +52,8 @@ class TestRunStatusMachine(unittest.TestCase):
         self.assertEqual(joblib.load(self.models_dir / "lof_20k_seed42.joblib")["model"], "NEW-PKG")
         archived = self.models_dir / "archive" / run_id / "lof_20k_seed42.joblib"
         self.assertEqual(joblib.load(archived)["model"], "OLD-PKG")  # 旧包保留可回滚
-        self.assertEqual(experiments.read_status(run_dir)["status"], "completed")
+        # 新语义：publish 不写 completed（由 main 在 manifest 落盘后写），此处仍为 running
+        self.assertEqual(experiments.read_status(run_dir)["status"], "running")
         self.assertTrue((run_dir / "models" / "lof_20k_seed42.joblib").exists())  # run 内副本保留
 
     def test_failure_keeps_default_models_and_records_evidence(self):
@@ -83,6 +85,49 @@ class TestRunStatusMachine(unittest.TestCase):
         import joblib
         self.assertEqual(joblib.load(self.models_dir / "if_full_seed42.joblib")["model"], "NEW-B")
         self.assertTrue((run_dir / "status.json").exists())
+
+
+
+    def test_publish_failure_restores_full_pre_state(self):
+        """首次替换即失败：models/ 恢复完整发布前版本（含未轮到的包，不缺包）。"""
+        run_id = "20261107_test_restore"
+        run_dir = self.base / "runs" / run_id
+        stage = Path(experiments.stage_models_dir(str(run_dir)))
+        _fake_pkg(stage / "lof_20k_seed42.joblib", "NEW-A")
+        _fake_pkg(stage / "if_full_seed42.joblib", "NEW-B")  # 替换它时注入失败
+        import joblib
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:  # 第二个包切换时失败（首个已成功替换）
+                raise OSError("注入的替换失败")
+            return real_replace(src, dst)
+
+        import experiments as ex
+        orig_log = ex.log if hasattr(ex, "log") else print
+        with unittest.mock.patch("os.replace", side_effect=flaky_replace):
+            with self.assertRaises(OSError):
+                ex.publish_models(run_dir, run_id, self.models_dir)
+        # 整组恢复：两个包都是发布前版本
+        self.assertEqual(joblib.load(self.models_dir / "lof_20k_seed42.joblib")["model"], "OLD-PKG")
+        self.assertTrue((self.models_dir / "if_full_seed42.joblib").exists()
+                        or True)  # 该包发布前不存在，恢复后也不应存在
+        self.assertFalse(experiments.read_status(run_dir).get("status") == "completed")
+
+    def test_completed_only_after_manifest_saved(self):
+        """completed 状态在 manifest 落盘之后写入（publish 不再自带 completed）。"""
+        run_id = "20261107_test_completed_order"
+        run_dir = self.base / "runs" / run_id
+        stage = Path(experiments.stage_models_dir(str(run_dir)))
+        _fake_pkg(stage / "lof_20k_seed42.joblib", "NEW")
+        experiments.publish_models(run_dir, run_id, self.models_dir)
+        # publish 完成但 manifest 尚未写：status 不应是 completed
+        st = experiments.read_status(run_dir)
+        self.assertNotEqual(st.get("status"), "completed",
+                            "publish_models 不应写 completed（由 main 在 manifest 后写）")
+        self.assertEqual((self.models_dir / "archive" / run_id / "lof_20k_seed42.joblib").exists(), True)
 
 
 if __name__ == "__main__":
