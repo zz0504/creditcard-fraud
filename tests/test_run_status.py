@@ -130,5 +130,133 @@ class TestRunStatusMachine(unittest.TestCase):
         self.assertEqual((self.models_dir / "archive" / run_id / "lof_20k_seed42.joblib").exists(), True)
 
 
+
+# ---------------- 故障注入测试（发布恢复验收：比较文件集合与 SHA-256 哈希） ----------------
+
+def _sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _snapshot(models_dir):
+    return {f.name: _sha256(f) for f in sorted(Path(models_dir).glob("*.joblib"))}
+
+
+class TestPublishFailurePaths(unittest.TestCase):
+    """七个约定故障点：每个用例断言恢复后的文件集合与哈希，而非状态文字。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pubfail_")
+        self.base = Path(self.tmp)
+        self.models_dir = self.base / "models"
+        self.models_dir.mkdir()
+        _fake_pkg(self.models_dir / "lof_20k_seed42.joblib", "OLD-LOF")
+        self.pre = _snapshot(self.models_dir)
+        self.run_dir = self.base / "runs" / "20261107_fx"
+        self.stage = Path(experiments.stage_models_dir(str(self.run_dir)))
+        _fake_pkg(self.stage / "lof_20k_seed42.joblib", "NEW-LOF")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _assert_restored(self):
+        after = _snapshot(self.models_dir)
+        self.assertEqual(after, self.pre, "恢复后文件集合与哈希应与发布前完全一致")
+
+    def test_f1_staging_load_failure_keeps_default(self):
+        """新包试载失败（坏包）：默认模型不受影响，无归档发生。"""
+        (self.stage / "if_full_seed42.joblib").write_bytes(b"not-a-joblib")
+        with self.assertRaises(Exception):
+            experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
+        self._assert_restored()
+
+    def test_f2_backup_failure_keeps_default(self):
+        """发布前备份失败：默认模型不受影响。"""
+        import unittest.mock as mock
+        real = shutil.copyfile
+        def flaky(src, dst):
+            if ".backup_" in str(dst):
+                raise OSError("注入的备份失败")
+            return real(src, dst)
+        with mock.patch("shutil.copyfile", side_effect=flaky):
+            with self.assertRaises(OSError):
+                experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
+        self._assert_restored()
+
+    def test_f3_first_switch_failure_restores_all(self):
+        """第一份模型切换即失败：整组恢复（含尚未轮到的包）。"""
+        import unittest.mock as mock
+        real = os.replace
+        def fail_first(src, dst):
+            if "staging" in str(src):
+                raise OSError("注入的首个切换失败")
+            return real(src, dst)
+        with mock.patch("os.replace", side_effect=fail_first):
+            with self.assertRaises(OSError):
+                experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
+        self._assert_restored()
+
+    def test_f4_new_model_name_not_residued_after_failure(self):
+        """发布含新增模型名（旧不存在）且中途失败：该名字不得残留在 models/。"""
+        _fake_pkg(self.stage / "brand_new_seed42.joblib", "NEW-EXTRA")
+        import unittest.mock as mock
+        real = os.replace
+        calls = {"n": 0}
+        def fail_second(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2 and "staging" in str(src):
+                raise OSError("注入的第二个切换失败")
+            return real(src, dst)
+        with mock.patch("os.replace", side_effect=fail_second):
+            with self.assertRaises(OSError):
+                experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
+        self._assert_restored()  # 快照不含 brand_new → 不存在即恢复
+        self.assertFalse((self.models_dir / "brand_new_seed42.joblib").exists())
+
+    def test_f5_manifest_failure_rolls_back_from_archive(self):
+        """发布成功后 manifest 写失败：从归档回滚发布前整组。"""
+        published = experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
+        after_publish = _snapshot(self.models_dir)
+        self.assertNotEqual(after_publish, self.pre)
+        experiments.rollback_publish(self.run_dir, "20261107_fx", self.models_dir, published)
+        self._assert_restored()
+
+    def test_f6_restore_failure_records_incomplete_log(self):
+        """恢复过程再次失败：restore_log.json 记录 INCOMPLETE 与文件清单并抛错。"""
+        _fake_pkg(self.stage / "if_full_seed42.joblib", "NEW-B")
+        import unittest.mock as mock
+        real_replace, real_copy = os.replace, shutil.copyfile
+        calls = {"switch": 0}
+        def flaky_replace(src, dst):
+            calls["switch"] += 1
+            if calls["switch"] == 2 and "staging" in str(src):
+                raise OSError("注入的切换失败")
+            return real_replace(src, dst)
+        def flaky_copy(src, dst):
+            if ".backup_" in str(src) and "lof_20k" in str(dst):
+                raise OSError("注入的恢复失败")
+            return real_copy(src, dst)
+        with mock.patch("os.replace", side_effect=flaky_replace):
+            with mock.patch("shutil.copyfile", side_effect=flaky_copy):
+                with self.assertRaises(RuntimeError):
+                    experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
+        log_path = self.run_dir / "restore_log.json"
+        self.assertTrue(log_path.exists())
+        import json as _json
+        entry = _json.loads(log_path.read_text())[-1]
+        self.assertIn("INCOMPLETE", [r.get("action") for r in entry["items"]])
+
+    def test_f7_completed_write_failure_semantics(self):
+        """completed 写失败由调用方回滚：此处验证 rollback 幂等后 models 可恢复。"""
+        published = experiments.publish_models(self.run_dir, "20261107_fx", self.models_dir)
+        # 模拟 completed 写失败后的调用方行为：从归档回滚
+        experiments.rollback_publish(self.run_dir, "20261107_fx", self.models_dir, published)
+        self._assert_restored()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

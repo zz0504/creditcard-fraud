@@ -357,7 +357,12 @@ def _run():
         # 避免出现"默认模型来自 status=failed 运行"的状态
         rollback_publish(run_dir, run_id, config.MODELS_DIR, pkg_names)
         raise
-    _write_status(run_dir, "completed")   # completed 只在发布与 manifest 全部落盘后
+    try:
+        _write_status(run_dir, "completed")   # completed 只在发布与 manifest 全部落盘后
+    except Exception:
+        # completed 写入失败：回滚发布，避免"模型已切换但 run 标记失败"的不一致
+        rollback_publish(run_dir, run_id, config.MODELS_DIR, pkg_names)
+        raise
     log("全部结果、图表、manifest、summary 与默认模型发布均完成（status=completed）")
 
 
