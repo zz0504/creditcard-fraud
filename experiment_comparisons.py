@@ -21,19 +21,20 @@ from experiment_baselines import METRIC_KEYS
 
 
 def rank_norm(s: np.ndarray) -> np.ndarray:
-    """分数 → [0,1] 名次（同分同名次）。仅在单个数据集内部使用。"""
-    return (rankdata(s) - 1) / max(len(s) - 1, 1)
+    """分数 → 本集合内百分位 [0,1]（并列取平均名次），消除各模型分数量纲差异。"""
+    return rankdata(s) / len(s)
 
 
 def frozen_percentile(queries: np.ndarray, calib_scores: np.ndarray) -> np.ndarray:
-    """冻结分位映射：查询分数在固定校准分布中的百分位。
+    """冻结分位数映射：查询分数在固定校准分布中的百分位。
 
     校准分布训练期一次性确定并随模型保存 → 任意单笔输入可独立评分，
     不依赖"同批数据一起排名"（按批排名口径无法逐笔服务）。
+    side="right"：查询值等于校准值时计入左侧，与历史口径一致。
     """
-    order = np.argsort(calib_scores)
-    pos = np.searchsorted(calib_scores[order], queries, side="left")
-    return np.clip(pos / max(len(calib_scores), 1), 0.0, 1.0)
+    qs = np.sort(np.asarray(calib_scores, dtype=float))
+    out = np.searchsorted(qs, np.asarray(queries, dtype=float), side="right") / len(qs)
+    return np.clip(out, 0.0, 1.0)
 
 
 def run_fusion(name: str, components: dict, yva, yte, scope="fusion_rank_avg"):
@@ -42,7 +43,7 @@ def run_fusion(name: str, components: dict, yva, yte, scope="fusion_rank_avg"):
     st = np.mean([rank_norm(v[1]) for v in components.values()], axis=0)
     tau = evaluate.f2_threshold(yva, sv)
     m = evaluate.metrics_at(yte, st, tau)
-    return dict(model=name, train_scope=scope, config="rank_avg", seed="-",
+    return dict(model=name, train_scope=scope, config="+".join(components), seed="-",
                 threshold=round(tau, 6), val_ap=evaluate.ap(yva, sv),
                 test_ap=evaluate.ap(yte, st), test_trapz_pr_auc=evaluate.trapz_pr_auc(yte, st),
                 fit_sec=0.0, predict_sec_val=0.0, predict_sec_test=0.0,
@@ -58,18 +59,18 @@ def run_few_label_lr(Xtr, ytr, normal_mask, Xva, yva, Xte, yte, k, n_reps, seed)
     fraud_idx = np.where(ytr == 1)[0]
     rows = []
     for rep in range(n_reps):
-        rng = np.random.default_rng(seed + rep)
-        pos = rng.choice(fraud_idx, size=k, replace=False)
+        rng = np.random.default_rng(seed + rep)  # 预注册种子序列，不挑选效果好的一次
+        chosen = rng.choice(fraud_idx, size=k, replace=False)
         mask = normal_mask.copy()
-        mask[pos] = True
-        m = train.make_lr(seed).fit(Xtr[mask], ytr[mask])
-        sv = m.predict_proba(Xva)[:, 1]
-        st = m.predict_proba(Xte)[:, 1]
-        tau = evaluate.f2_threshold(yva, sv)
-        mm = evaluate.metrics_at(yte, st, tau)
-        rows.append(dict(k=k, rep=rep, val_ap=evaluate.ap(yva, sv), test_ap=evaluate.ap(yte, st),
-                         threshold=round(tau, 6),
-                         **{kk: mm[kk] for kk in ("alerts", "TP", "FP", "recall", "precision", "F2")}))
+        mask[chosen] = True
+        m_lr = train.make_lr(config.SEEDS[0]).fit(Xtr[mask], ytr[mask])
+        s_va = m_lr.predict_proba(Xva)[:, 1]
+        s_te = m_lr.predict_proba(Xte)[:, 1]
+        tau = evaluate.f2_threshold(yva, s_va)
+        mm = evaluate.metrics_at(yte, s_te, tau)
+        rows.append(dict(k=k, rep=rep, n_fraud_used=k, threshold=round(tau, 6),
+                         val_ap=evaluate.ap(yva, s_va), test_ap=evaluate.ap(yte, s_te),
+                         **{kk: mm[kk] for kk in ("alerts", "TP", "FP", "recall", "precision", "F1", "F2")}))
     return rows
 
 

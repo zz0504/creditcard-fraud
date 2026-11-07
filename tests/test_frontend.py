@@ -65,8 +65,19 @@ class FrontendContracts(unittest.TestCase):
         self.assertTrue((exported.model_sha256 == 'model').all())
 
     def test_incomplete_run_not_available(self):
-        done, incomplete = ui.completed_runs(config.RUNS_DIR)
-        self.assertIn('20261105_162705_5548954f', [p.name for p in done])
+        # 自建临时 run 目录验证 completed/incomplete 判定，不依赖本地历史 run
+        import tempfile, json as _json
+        from pathlib import Path as _P
+        with tempfile.TemporaryDirectory() as td:
+            r1 = _P(td) / "20261107_ok_run"; (r1 / "results").mkdir(parents=True)
+            (r1 / "results" / "a.csv").write_text("x")
+            (r1 / "summary.md").write_text("# s")
+            (r1 / "manifest.json").write_text(_json.dumps({"consistency": "PASS"}))
+            r2 = _P(td) / "20261107_bad_run"; (r2 / "results").mkdir(parents=True)
+            (r2 / "manifest.json").write_text(_json.dumps({"consistency": "FAIL"}))
+            done, incomplete = ui.completed_runs(td)
+            self.assertIn("20261107_ok_run", [p.name for p in done])
+            self.assertIn("20261107_bad_run", [p.name for p in incomplete])
         self.assertIn('20261105_162635_5a096d05', [p.name for p in incomplete])
 
 

@@ -168,11 +168,30 @@ def publish_models(run_dir, run_id: str, models_dir: str) -> list[str]:
 
 
 def rollback_publish(run_dir, run_id: str, models_dir: str, names: list[str]):
-    """发布后、manifest 落盘前失败时，从归档恢复发布前整组。
+    """发布成功后、manifest/completed 落盘前失败时，从归档恢复发布前整组。
 
-    成功发布后备份已移入 archive/<run_id>/，该目录即恢复来源。
+    仅当归档目录存在（即本次发布已成功切换并归档）才执行；归档不存在
+    说明发布从未完成——此时 models/ 的状态由 publish_models 自身负责，
+    本函数拒绝执行任何删除，避免把"没有备份"误判为"发布前没有该模型"。
     """
     archive_dir = os.path.join(models_dir, "archive", run_id)
+    if not os.path.isdir(archive_dir):
+        raise RuntimeError(f"归档 {archive_dir} 不存在：发布未完成，不可回滚（models/ 由 "
+                           "publish_models 的内部恢复负责，请勿在外层对发布失败重复回滚）")
+    # 归档半途失败的场景：publish_models 会保留 .backup_<run_id> 目录；
+    # 回滚前先把归档缺失的名字从备份补齐，避免把"归档缺文件"误判为
+    # "发布前不存在该模型"而删除。
+    bak_dir = os.path.join(models_dir, f".backup_{run_id}")
+    for fname in names:
+        if (not os.path.exists(os.path.join(archive_dir, fname))
+                and os.path.exists(os.path.join(bak_dir, fname))):
+            shutil.copyfile(os.path.join(bak_dir, fname), os.path.join(archive_dir, fname))
+            log(f"归档缺失 {fname}，已从保留的备份目录补齐")
     log(f"发布后失败：从 {archive_dir} 回滚发布前整组版本…")
     restore_pre_publish_state(run_dir, run_id, models_dir, names, archive_dir,
                               trigger="post_publish_failed")
+
+
+def mark_completed(run_dir):
+    """公开接口：completed 状态写入（供 experiments 调用，不跨模块用私有函数）。"""
+    _write_status(run_dir, "completed")

@@ -37,8 +37,9 @@ from experiment_reports import (RunOutputs, make_figures, save_results, write_su
 from experiment_robustness import (exp_ae, exp_ae_fair, exp_complementarity,
                                    exp_data_scaling, exp_eval_protocol, exp_pollution,
                                    exp_time_stability)
-from run_lifecycle import (_write_status, log, mark_failed, publish_models,
+from run_lifecycle import (log, mark_completed, mark_failed, publish_models,
                            rollback_publish, stage_models_dir)
+import run_lifecycle
 
 import models_extra  # noqa: F401  （实验 10/12/17 等依赖）
 
@@ -324,7 +325,9 @@ def _run():
         df_freeze=df_freeze, df_pca_deep=deep.df_deep, df_ae=ae.df, df_hgb=df_hgb,
         df_budget=df_budget, df_fair=df_fair, df_seg_pca=df_seg_pca,
         pollution_results=pollution_results, df_comp=df_comp, df_jac=df_jac,
-        df_union=df_union, df_scale=df_scale)
+        df_union=df_union, df_scale=df_scale,
+        seed_summary=seed_summary, few_summary=few_summary, fz_verdict=fz_verdict,
+        ae_verdict=ae.verdict, fair_verdict=fair_verdict)
     save_results(res_dir, outputs, rate_rows, few_summary)
 
     run_manifest["timing"]["total_sec"] = round(time.perf_counter() - t_start, 2)
@@ -332,9 +335,8 @@ def _run():
         ["model", "threshold", "val_ap", "test_ap", "recall", "F2"]].to_dict(orient="records")
     run_manifest["consistency"] = consistency
     manifest_mod.save(run_manifest, os.path.join(run_dir, "manifest.json"))
-    write_summary(run_dir, dataset, run_id, outputs, seed_summary, consistency,
-                  if_cfg, lof_nn, baselines.best_nc, deep.best_nc_v, few_summary,
-                  fz_verdict, ae.verdict, fair_verdict)
+    write_summary(run_dir, dataset, run_id, outputs, consistency,
+                  if_cfg, lof_nn, baselines.best_nc, deep.best_nc_v)
 
     # ---------------- 全部落盘完成 → 发布（可被 SKIP_PUBLISH 跳过） ----------------
     if not (consistency == "PASS" and baselines.reload_consistency == "PASS"
@@ -347,20 +349,16 @@ def _run():
         return
     pkg_names = ("if_full_seed42.joblib", "lof_20k_seed42.joblib", "lr_seed42.joblib",
                  "pca_v_seed42.joblib")
+    # publish_models 失败时其内部已按发布前整组恢复，此处不重复回滚；
+    # 外层 rollback 仅用于"发布已成功、后续 manifest/completed 写入失败"的场景
+    # （此时归档必定存在）。
+    published = publish_models(run_dir, run_id, config.MODELS_DIR)
     try:
-        published = publish_models(run_dir, run_id, config.MODELS_DIR)
         run_manifest["models"] = {f: manifest_mod.sha256_file(os.path.join(config.MODELS_DIR, f))
                                   for f in published}
         manifest_mod.save(run_manifest, os.path.join(run_dir, "manifest.json"))
+        run_lifecycle.mark_completed(run_dir)   # completed 只在发布与 manifest 全部落盘后
     except Exception:
-        # 发布成功但后续 manifest 写入失败：从归档回滚发布前整组，
-        # 避免出现"默认模型来自 status=failed 运行"的状态
-        rollback_publish(run_dir, run_id, config.MODELS_DIR, pkg_names)
-        raise
-    try:
-        _write_status(run_dir, "completed")   # completed 只在发布与 manifest 全部落盘后
-    except Exception:
-        # completed 写入失败：回滚发布，避免"模型已切换但 run 标记失败"的不一致
         rollback_publish(run_dir, run_id, config.MODELS_DIR, pkg_names)
         raise
     log("全部结果、图表、manifest、summary 与默认模型发布均完成（status=completed）")

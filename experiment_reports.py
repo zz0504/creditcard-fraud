@@ -49,6 +49,12 @@ class RunOutputs:
     df_jac: pd.DataFrame
     df_union: pd.DataFrame
     df_scale: pd.DataFrame
+    # 非表格产物（summary 各节判定与汇总）
+    seed_summary: dict = None
+    few_summary: pd.DataFrame = None
+    fz_verdict: str = ""
+    ae_verdict: str = ""
+    fair_verdict: str = ""
 
 
 def save_results(res_dir, outputs: RunOutputs, rate_rows, few_summary):
@@ -109,11 +115,15 @@ def make_figures(fig_dir, yte, s_if, s_lof, s_lr, tau_if, df_th):
     fig.savefig(os.path.join(fig_dir, "threshold_alerts.png"), dpi=150); plt.close()
 
 
-def write_summary(run_dir, dataset, run_id, outputs: RunOutputs, seed_summary, consistency,
-                  if_cfg, lof_nn, best_nc, best_nc_v, few_summary, fz_verdict, ae_verdict,
-                  fair_verdict):
-    """生成 summary.md（逐实验小节 + 表格 + 口径说明）。"""
+def write_summary(run_dir, dataset, run_id, outputs: RunOutputs, consistency,
+                  if_cfg, lof_nn, best_nc, best_nc_v):
+    """生成 summary.md（逐实验小节 + 表格 + 口径说明）。
+
+    判定文案与汇总表随 RunOutputs 一并传入，避免长位置参数列表。
+    """
     o = outputs
+    seed_summary, few_summary = o.seed_summary, o.few_summary
+    fz_verdict, ae_verdict, fair_verdict = o.fz_verdict, o.ae_verdict, o.fair_verdict
     lines = [
         "# 实验汇总（真实运行输出）", "",
         f"- run_id: `{run_id}`（完整 manifest 见 manifest.json）",

@@ -258,5 +258,72 @@ class TestPublishFailurePaths(unittest.TestCase):
         self._assert_restored()
 
 
+
+class TestRollbackChainGuards(unittest.TestCase):
+    """审查复现的三条发布调用链失败路径（v2.5 修复后必须全部安全）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rbchain_")
+        self.base = Path(self.tmp)
+        self.models_dir = self.base / "models"
+        self.models_dir.mkdir()
+        _fake_pkg(self.models_dir / "lof_20k_seed42.joblib", "OLD-LOF")
+        _fake_pkg(self.models_dir / "lr_seed42.joblib", "OLD-LR")
+        self.pre = _snapshot(self.models_dir)
+        self.run_dir = self.base / "runs" / "20261107_guard"
+        self.stage = Path(experiments.stage_models_dir(str(self.run_dir)))
+        _fake_pkg(self.stage / "lof_20k_seed42.joblib", "NEW-LOF")
+        _fake_pkg(self.stage / "lr_seed42.joblib", "NEW-LR")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_g1_no_archive_rollback_refuses_and_keeps_models(self):
+        """试载失败（归档不存在）后误调 rollback：拒绝执行且不删任何默认包。"""
+        (self.stage / "if_full_seed42.joblib").write_bytes(b"bad")
+        with self.assertRaises(Exception):
+            experiments.publish_models(self.run_dir, "20261107_guard", self.models_dir)
+        with self.assertRaises(RuntimeError):
+            experiments.rollback_publish(self.run_dir, "20261107_guard",
+                                         self.models_dir, ["lof_20k_seed42.joblib"])
+        self.assertEqual(_snapshot(self.models_dir), self.pre)  # 四包全在（此处两包）
+
+    def test_g2_inner_recovery_not_undone_by_outer_rollback(self):
+        """切换失败：内层已恢复整组旧版；外层 rollback（无归档）被拒绝，旧版不被移除。"""
+        import unittest.mock as mock
+        real = os.replace
+        calls = {"n": 0}
+        def fail_second(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2 and "staging" in str(src):
+                raise OSError("注入的第二个切换失败")
+            return real(src, dst)
+        with mock.patch("os.replace", side_effect=fail_second):
+            with self.assertRaises(OSError):
+                experiments.publish_models(self.run_dir, "20261107_guard", self.models_dir)
+        self.assertEqual(_snapshot(self.models_dir), self.pre)  # 内层恢复成功
+        with self.assertRaises(RuntimeError):
+            experiments.rollback_publish(self.run_dir, "20261107_guard", self.models_dir,
+                                         ["lof_20k_seed42.joblib", "lr_seed42.joblib"])
+        self.assertEqual(_snapshot(self.models_dir), self.pre)  # 未被重复回滚移除
+
+    def test_g3_partial_archive_filled_from_backup_before_rollback(self):
+        """归档半途失败（归档缺一个名字）+ manifest 失败：从保留备份补齐后完整恢复。"""
+        import unittest.mock as mock
+        real = os.replace
+        calls = {"n": 0}
+        def flaky_archive(src, dst):
+            calls["n"] += 1
+            if "archive" in str(dst) and calls["n"] == 2:  # 第二个包归档 move 失败
+                raise OSError("注入的归档失败")
+            return real(src, dst)
+        with mock.patch("os.replace", side_effect=flaky_archive):
+            experiments.publish_models(self.run_dir, "20261107_guard", self.models_dir)
+        # 模拟 manifest 写失败触发外层回滚
+        experiments.rollback_publish(self.run_dir, "20261107_guard", self.models_dir,
+                                     ["lof_20k_seed42.joblib", "lr_seed42.joblib"])
+        self.assertEqual(_snapshot(self.models_dir), self.pre)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

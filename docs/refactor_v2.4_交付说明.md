@@ -20,7 +20,7 @@ data → features → train / models_extra → evaluate → predict → ui_logic
 | 验证项 | 方法 | 结果 |
 |---|---|---|
 | 全部实验指标 | `SKIP_PUBLISH=1` 完整跑 run `20261107_102615_f0d970c0` 与冻结 run `20261106_201533_b7e883d6` 的 28 个 CSV 逐位比对 | **全部实验指标一致**；差异仅 fit_sec/predict_sec 计时列（机器噪声） |
-| 未重训/未覆盖 | SKIP_PUBLISH 开关 | 默认模型与历史结果未触碰 |
+| 未重训/未覆盖 | SKIP_PUBLISH 开关（注意：该开关仍执行完整训练，只是跳过发布；"未触碰"仅指默认模型与历史结果，非"未训练"） | 默认模型与历史结果未触碰 |
 | 入口与加载 | import 15 模块 + 现有模型包加载 | OK，无副作用（无新增 run 目录） |
 | 结构五项 | 循环导入 / import 副作用 / 跨模块同名函数 / 核心模块 streamlit 依赖 / globals()·locals() | 全部通过 |
 | 回归 | 九套测试 | 全绿 |
