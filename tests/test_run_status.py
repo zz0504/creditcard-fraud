@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import experiments
+import run_lifecycle as experiments
 
 
 def _fake_pkg(path, marker):
@@ -105,7 +105,7 @@ class TestRunStatusMachine(unittest.TestCase):
                 raise OSError("注入的替换失败")
             return real_replace(src, dst)
 
-        import experiments as ex
+        import run_lifecycle as ex
         orig_log = ex.log if hasattr(ex, "log") else print
         with unittest.mock.patch("os.replace", side_effect=flaky_replace):
             with self.assertRaises(OSError):

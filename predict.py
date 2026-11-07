@@ -4,7 +4,7 @@
 纪律：推理只调用 transform 与评分函数，不重新 fit 缩放器；
 同一模型包下逐条与批量评分结果一致（experiments.py 中有校验）。
 
-v1.1 修复（优化方案 §二.2 / §二.3 / §三.3）：
+v1.1：
 - check_columns 增加 Amount 非负、Class（存在时）0/1 校验；
 - 新增 apply_threshold：对已评分结果原子更新 threshold 与 is_suspicious，
   界面调阈值、图表、导出与运行记录引用同一结果对象，不再重复评分。

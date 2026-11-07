@@ -201,7 +201,7 @@ with st.sidebar:
 page = st.session_state.page
 if page == '开始使用':
     st.markdown('<div class="guilloche"></div>', unsafe_allow_html=True)
-    st.markdown('''<div class="hero"><h1>从一份交易数据，<br>找到值得复核的线索。</h1><p>选择交易文件，让模型为每笔交易评分。筛出可疑记录、查看检测依据，再将结果下载保存。</p></div>''', unsafe_allow_html=True)
+    st.markdown('''<div class="hero"><h1>上传交易 CSV，<br>检测可疑交易。</h1><p>选择交易文件，让模型为每笔交易评分。筛出可疑记录、查看检测依据，再将结果下载保存。</p></div>''', unsafe_allow_html=True)
     a, b, _ = st.columns([1.4, 1.4, 3])
     if a.button('体验示例检测 →', type='primary', width='stretch'):
         try:
