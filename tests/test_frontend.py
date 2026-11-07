@@ -78,7 +78,7 @@ class FrontendContracts(unittest.TestCase):
             done, incomplete = ui.completed_runs(td)
             self.assertIn("20261107_ok_run", [p.name for p in done])
             self.assertIn("20261107_bad_run", [p.name for p in incomplete])
-        self.assertIn('20261105_162635_5a096d05', [p.name for p in incomplete])
+            self.assertNotIn("20261107_bad_run", [p.name for p in done])
 
 
 class GuidedFlow(unittest.TestCase):
