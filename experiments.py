@@ -92,29 +92,44 @@ def mark_failed(run_dir, exc: Exception):
 
 
 def publish_models(run_dir, run_id: str, models_dir: str):
-    """检查通过：旧默认包归档 → run 内暂存包逐个切换为默认 → status=completed.
+    """检查通过后的整组发布：准备并验证 → 归档 → 逐个切换，失败自动回滚。
 
-    原子化（审查第五轮）：新包先全部复制到 models/ 的临时子目录，任一复制失败则
-    清理退出（models/ 未被触碰）；全部成功后再逐个 os.replace 原子切换——中途失败
-    仅影响已替换文件且旧版均在归档中可回滚。run 内副本始终保留。
+    整组回滚（审查第六轮）：新包先全部复制到临时目录并逐个试载验证；
+    旧整组先归档，再逐个 os.replace 切换——任一 replace 失败时，从归档恢复
+    已替换的文件（models/ 回到发布前状态）后抛错。run 内副本始终保留。
     """
+    import joblib
     stage = os.path.join(run_dir, "models")
     names = sorted(os.listdir(stage))
     tmp_dir = os.path.join(models_dir, f".staging_{run_id}")
     os.makedirs(tmp_dir, exist_ok=True)
+    replaced = []
     try:
-        for f_ in names:  # 先完整复制到临时目录
-            shutil.copyfile(os.path.join(stage, f_), os.path.join(tmp_dir, f_))
+        for f_ in names:  # 1) 准备 + 验证（可加载且含必需键）
+            dst = os.path.join(tmp_dir, f_)
+            shutil.copyfile(os.path.join(stage, f_), dst)
+            pkg_check = joblib.load(dst)
+            missing = {"kind", "model", "scaler", "threshold"} - set(pkg_check)
+            if missing:
+                raise RuntimeError(f"暂存包 {f_} 缺少必需字段 {missing}，中止发布")
         old = [f for f in names if os.path.exists(os.path.join(models_dir, f))]
-        if old:
-            archive_dir = os.path.join(models_dir, "archive", run_id)
+        archive_dir = os.path.join(models_dir, "archive", run_id)
+        if old:  # 2) 旧整组归档
             os.makedirs(archive_dir, exist_ok=True)
             for f_ in old:
                 os.replace(os.path.join(models_dir, f_), os.path.join(archive_dir, f_))
             log(f"旧默认模型包已归档 → {archive_dir}")
-        for f_ in names:  # 原子切换
-            os.replace(os.path.join(tmp_dir, f_), os.path.join(models_dir, f_))
-        log(f"检查通过：新模型包已切换为默认（{len(names)} 个，run 内副本保留于 {stage}）")
+        try:      # 3) 逐个切换；失败则从归档回滚已替换文件
+            for f_ in names:
+                os.replace(os.path.join(tmp_dir, f_), os.path.join(models_dir, f_))
+                replaced.append(f_)
+        except Exception:
+            log(f"发布中途失败，回滚 {len(replaced)} 个已替换文件…")
+            for f_ in replaced:
+                if os.path.exists(os.path.join(archive_dir, f_)):
+                    os.replace(os.path.join(archive_dir, f_), os.path.join(models_dir, f_))
+            raise
+        log(f"检查通过：新模型包整组切换为默认（{len(names)} 个，run 内副本保留于 {stage}）")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     _write_status(run_dir, "completed")
@@ -853,25 +868,29 @@ def _run():
         return np.argsort(-s)[:k]
 
     def quota_list(s_a, s_b, k, first="a"):
-        """交替配额：a、b 轮流各取 1 条未入选的最高分，直到满 K 条。"""
-        picked, ia, ib, turn_a = [], 0, 0, (first == "a")
-        while len(picked) < k:
-            if turn_a and ia < k:
-                picked.append(int(top_idx(s_a, k * 2)[ia])); ia += 1
-            elif not turn_a and ib < k:
-                picked.append(int(top_idx(s_b, k * 2)[ib])); ib += 1
-            elif ia < k * 2:
-                picked.append(int(top_idx(s_a, k * 2)[ia])); ia += 1
-            elif ib < k * 2:
-                picked.append(int(top_idx(s_b, k * 2)[ib])); ib += 1
-            else:
-                break
+        """交替配额：a、b 轮流取下一个未入选的最高分，按"已选唯一交易数"计数直到恰满 K 条。
+
+        （审查第六轮修复：此前先取 K 次再去重，两模型选中同一笔时最终不足 K。）
+        """
+        order_a, order_b = np.argsort(-s_a), np.argsort(-s_b)
+        picked, ia, ib, turn_a = set(), 0, 0, (first == "a")
+        seq = []
+        while len(picked) < k and (ia < len(order_a) or ib < len(order_b)):
+            cand = None
+            for _ in range(2):  # 本回合至多尝试两侧各一次
+                if turn_a and ia < len(order_a):
+                    c = int(order_a[ia]); ia += 1
+                    if c not in picked:
+                        cand = c; break
+                elif not turn_a and ib < len(order_b):
+                    c = int(order_b[ib]); ib += 1
+                    if c not in picked:
+                        cand = c; break
+                turn_a = not turn_a
+            if cand is not None:
+                picked.add(cand); seq.append(cand)
             turn_a = not turn_a
-        seen, uniq = set(), []
-        for p in picked:
-            if p not in seen:
-                seen.add(p); uniq.append(p)
-        return np.array(uniq[:k])
+        return np.array(seq[:k])
 
     fraud_te_idx = set(np.where(fraud_mask_te)[0].tolist())
     union_rows = []

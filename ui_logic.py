@@ -146,7 +146,12 @@ def completed_runs(root):
             continue
         try:
             meta = json.loads((path / 'manifest.json').read_text())
+            # status.json 仅 v2.0+ run 存在；历史 run 无该文件时不视为不完整，
+            # 仅显式 failed/running 被排除（审查第六轮：结果列表检查运行状态）
+            status = json.loads((path / 'status.json').read_text()).get('status') \
+                if (path / 'status.json').is_file() else None
             complete = (meta.get('consistency') == 'PASS'
+                        and status not in ('failed', 'running')
                         and bool(list((path / 'results').glob('*.csv')))
                         and (path / 'summary.md').is_file())
         except (OSError, ValueError):
