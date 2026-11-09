@@ -1,0 +1,64 @@
+{
+  "generated_at": "2026-11-04 17:31:12",
+  "data_sha256": "76274b691b16a6c49d3f159c883398e03ccd6d1ee12d9d8ee38f4b4b98551a89",
+  "val_rows": 56744,
+  "val_pos": 57,
+  "threshold_rule": "v1.1 同分组（唯一分数值枚举；F2 最大 → FP 最少 → 阈值最高）",
+  "if_full_seed42.joblib": {
+    "old_threshold": 0.5799237079023543,
+    "new_threshold": 0.5799237079023543,
+    "changed": false,
+    "old_val": {
+      "F2": 0.171233,
+      "FP": 477,
+      "alerts": 502,
+      "recall": 0.438596
+    },
+    "new_val": {
+      "F2": 0.171233,
+      "FP": 477,
+      "alerts": 502,
+      "recall": 0.438596
+    },
+    "val_ap": 0.032995,
+    "action": "不受影响，仅记录"
+  },
+  "lof_20k_seed42.joblib": {
+    "old_threshold": 2.6661320506583746,
+    "new_threshold": 2.6661320506583746,
+    "changed": false,
+    "old_val": {
+      "F2": 0.481586,
+      "FP": 91,
+      "alerts": 125,
+      "recall": 0.596491
+    },
+    "new_val": {
+      "F2": 0.481586,
+      "FP": 91,
+      "alerts": 125,
+      "recall": 0.596491
+    },
+    "val_ap": 0.19643,
+    "action": "不受影响，仅记录"
+  },
+  "lr_seed42.joblib": {
+    "old_threshold": 0.9999277505332553,
+    "new_threshold": 0.9999277505332553,
+    "changed": false,
+    "old_val": {
+      "F2": 0.738832,
+      "FP": 20,
+      "alerts": 63,
+      "recall": 0.754386
+    },
+    "new_val": {
+      "F2": 0.738832,
+      "FP": 20,
+      "alerts": 63,
+      "recall": 0.754386
+    },
+    "val_ap": 0.752904,
+    "action": "不受影响，仅记录"
+  }
+}

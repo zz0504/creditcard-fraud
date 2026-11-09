@@ -14,6 +14,7 @@ outputs_run.log
 # 系统
 .DS_Store
 
-# 非代码材料目录
-codex审计/
+# 非代码材料目录（论文与实施材料除外）
+codex审计/*
+!codex审计/20261104-实施/
 fresh-projects/
