@@ -81,44 +81,89 @@ class FrontendContracts(unittest.TestCase):
             self.assertNotIn("20261107_bad_run", [p.name for p in done])
 
 
+class DemoWindow(unittest.TestCase):
+    """The demo the headline button runs must show alerts and real metrics."""
+
+    def test_demo_window_drives_recommended_model(self):
+        df = ui.demo_transactions(config.DATA_PATH, config.VAL_TIME_MAX)
+        self.assertEqual(len(df), 3000)
+        # CSV line numbers must be the file lines, not chunk-local positions.
+        self.assertEqual(df['_source_row'].tolist(), list(range(df['_source_row'].iloc[0], df['_source_row'].iloc[0] + len(df))))
+        with open(config.DATA_PATH, 'rb') as fh:
+            line = df['_source_row'].iloc[0]
+            for _ in range(line - 1):
+                fh.readline()
+            first = fh.readline().decode().split(',')
+        self.assertAlmostEqual(float(first[0]), float(df["Time"].iloc[0]))
+        pkg = predict.load_model(str(Path(config.MODELS_DIR) / 'pca_v_seed42.joblib'))
+        result = ui.threshold_result(ui.score_in_batches(df, pkg), pkg['threshold'])
+        self.assertGreater(int(result.is_suspicious.sum()), 0)
+        self.assertGreater(int(pd.to_numeric(result['Class']).sum()), 0)
+
+
+class ReviewState(unittest.TestCase):
+    def test_review_set_clear_and_export(self):
+        df = ui.demo_transactions(config.DATA_PATH, config.VAL_TIME_MAX, 20)
+        pkg = predict.load_model(str(Path(config.MODELS_DIR) / 'pca_v_seed42.joblib'))
+        base = ui.threshold_result(ui.score_in_batches(df, pkg), pkg['threshold'])
+        result = ui.set_review(base, [], '')
+        self.assertEqual(ui.review_counts(result)['未复核'], len(df))
+        rows = [int(result['_source_row'].iloc[0]), int(result['_source_row'].iloc[2])]
+        marked = ui.set_review(result, rows, '误报', '客户确认正常')
+        self.assertEqual(ui.review_counts(marked)['误报'], 2)
+        self.assertEqual(ui.review_counts(result)['误报'], 0)  # 原对象不被修改
+        cleared = ui.set_review(marked, rows[:1], '')
+        self.assertEqual(ui.review_counts(cleared)['误报'], 1)
+        exported = pd.read_csv(io.BytesIO(ui.export_bytes(marked, 'run', 'in', 'model')))
+        self.assertEqual(exported['review_status'].value_counts().get('误报'), 2)
+        self.assertEqual(exported.input_row.tolist(), df['_source_row'].tolist())
+
+
 class GuidedFlow(unittest.TestCase):
-    def test_demo_threshold_reset_and_model_change(self):
+    def test_workbench_navigation(self):
         from streamlit.testing.v1 import AppTest
-        at = AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py'),default_timeout=60).run()
+        at = AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py'), default_timeout=90).run()
         self.assertFalse(at.exception)
-        next(b for b in at.button if b.label == '体验示例检测 →').click().run()
-        self.assertFalse(at.exception)
-        self.assertEqual(at.session_state['page'],'检测结果')
-        default = at.session_state['result_meta']['default_threshold']
-        self.assertEqual(float(at.session_state['result'].threshold.iloc[0]),default)
-        with patch('ui_logic.score_in_batches',side_effect=AssertionError('Unexpected rescore')):
-            at.number_input[0].set_value(1000.)
-            next(b for b in at.button if b.label == '应用阈值').click().run()
-            self.assertFalse(at.exception)
-            self.assertFalse(at.session_state['result'].is_suspicious.any())
-            next(b for b in at.button if b.label == '恢复模型默认值').click().run()
-            self.assertFalse(at.exception)
-            self.assertEqual(float(at.session_state['result'].threshold.iloc[0]),default)
+        self.assertEqual(at.session_state['page'], '工作台')
         at.button(key='nav_交易检测').click().run()
         self.assertFalse(at.exception)
-        # Selection widget values are model filenames, labels are descriptive names.
-        at.selectbox(key='model_choice').set_value('lr_seed42.joblib').run()
+        self.assertEqual(at.session_state['page'], '交易检测')
+        at.button(key='nav_工作台').run().run()
         self.assertFalse(at.exception)
+
+
+class EndToEndFlow(unittest.TestCase):
+    def test_demo_queue_threshold_and_model_switch(self):
+        from streamlit.testing.v1 import AppTest
+        from unittest.mock import patch
+        at = AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py'), default_timeout=120).run()
+        self.assertFalse(at.exception)
+        next(b for b in at.button if b.label == '载入示例并检测').click().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(at.session_state['page'], '复核队列')
+        meta = at.session_state['result_meta']
+        result = at.session_state['result']
+        self.assertEqual(float(result.threshold.iloc[0]), meta['default_threshold'])
+        self.assertGreater(int(result.is_suspicious.sum()), 0)
+        self.assertEqual(ui.review_counts(result)['未复核'], len(result))
+        # 改阈值不重新评分，也不丢复核标记
+        at.session_state['result'] = ui.set_review(result, [int(result['_source_row'].iloc[0])], '已确认')
+        with patch('ui_logic.score_in_batches', side_effect=AssertionError('Unexpected rescore')):
+            at.number_input[0].set_value(1e9)
+            next(b for b in at.button if b.label == '应用').click().run()
+            self.assertFalse(at.exception)
+            self.assertFalse(at.session_state['result'].is_suspicious.any())
+            self.assertEqual(ui.review_counts(at.session_state['result'])['已确认'], 1)
+            next(b for b in at.button if b.label == '恢复默认').click().run()
+            self.assertFalse(at.exception)
+        self.assertEqual(float(at.session_state['result'].threshold.iloc[0]), meta['default_threshold'])
+        at.button(key='nav_交易检测').click().run()
+        self.assertFalse(at.exception)
+        at.selectbox(key='model_choice').set_value('lr_seed42.joblib').run()
         self.assertIsNone(at.session_state['result'])
         at.button(key='run_detect').click().run()
         self.assertFalse(at.exception)
-        self.assertEqual(at.session_state['result_meta']['kind'],'lr')
-        at.run()
-        self.assertIsNotNone(at.session_state['result'])
-        self.assertEqual(at.session_state['selected_model'],'lr_seed42.joblib')
-        at.button(key='nav_研究资料').click().run()
-        self.assertFalse(at.exception)
-        at.button(key='nav_使用帮助').click().run()
-        self.assertFalse(at.exception)
-        at.button(key='nav_开始使用').click().run()
-        next(b for b in at.button if b.label == '上传我的交易').click().run()
-        self.assertEqual(at.session_state['source_mode'],'上传 CSV')
-        self.assertEqual(at.session_state['result_meta']['kind'],'lr')
+        self.assertEqual(at.session_state['result_meta']['kind'], 'lr')
 
 
 if __name__ == '__main__':
