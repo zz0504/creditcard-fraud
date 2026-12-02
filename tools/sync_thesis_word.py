@@ -3,26 +3,24 @@
 
 只重建 md 与 Word 标题能一一对应、且本轮确实改动的小节：4.9（整节）、摘要/Abstract
 的结果段、2.2.1 一段、5.x 结论段。其余段落原样保留（送达版的文字重写不在本脚本职责内）。
-用法：python3 tools/sync_thesis_word.py --dry | python3 tools/sync_thesis_word.py
-（需 python-docx；运行前先在 OUT 同目录放一份送达版 Word，输出为 *_本轮数字修订.docx）
+用法：python3 -S sync_word.py --dry | python3 -S sync_word.py
 """
 import sys
 sys.path[:0] = ['/Users/m17/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/lib/python3.12/site-packages']
 import copy
 import re
+import mapping
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 from docx.text.paragraph import Paragraph
 
-PROJ = '/Users/m17/Documents/Trae-CN/default/creditcard_fraud/codex审计/20261104-实施/论文全文.md'
-WORD = '/Users/m17/Documents/ChatGPT/New project 8/答辩材料/评审修订版/论文全文（评审修订版）.docx'
 OUT = '/Users/m17/Documents/ChatGPT/New project 8/答辩材料/评审修订版/论文全文（评审修订版_本轮数字修订）.docx'
 IMG_DIR = '/Users/m17/Documents/Trae-CN/default/creditcard_fraud/codex审计/20261104-实施/'
 
 
-def md_blocks(path=PROJ):
+def md_blocks(path=mapping.PROJ):
     out, cur_title, cur_level, buf = [], None, None, []
     for line in open(path, encoding='utf-8').read().split('\n'):
         m = re.match(r'^(#{1,3}) (.+)$', line)
@@ -100,7 +98,7 @@ def _spacer(parent, tpl, text):
 
 def main(dry):
     blocks = md_blocks()
-    d = Document(WORD)
+    d = Document(mapping.WORD)
     paras = list(d.paragraphs)
     log = []
 
@@ -233,6 +231,33 @@ def main(dry):
             replace_text(para, text)
             anchor = para
         log.append(('rebuilt', f'{title}：{len(src)} 段'))
+
+    # 测试计数：送达版写 73，实际 8 套共 77 项；只改数字，措辞沿用送达版
+    cnt = 0
+    import re as _re
+    def _fix(text):
+        return text.replace('72 项', '77 项').replace('73 项', '77 项')
+    for para in d.paragraphs:
+        full = para.text
+        if '72 项' in full or '73 项' in full:
+            replace_text(para, _fix(full))
+            cnt += 1
+    for table in d.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                for para in cell.paragraphs:
+                    for run in para.runs:
+                        if '72 项' in run.text or '73 项' in run.text:
+                            run.text = _fix(run.text); cnt += run.text.count('77 项')
+    # 前端契约一行：8 -> 13（新增加演示窗口/复核标记/上传模式切换用例）
+    for table in d.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells]
+            if cells and cells[0] == '前端契约' and len(cells) > 1 and cells[1] == '8':
+                for run in row.cells[1].paragraphs[0].runs:
+                    run.text = '13'
+                cnt += 1
+    log.append(('count', f'测试计数替换 {cnt} 处'))
 
     d.save(OUT)
     for l in log:
