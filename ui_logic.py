@@ -3,6 +3,7 @@ import csv
 import hashlib
 import io
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -38,20 +39,29 @@ def read_transactions(raw):
     predict.check_columns(df)
     for col in features.FEATURE_COLS + (['Class'] if 'Class' in df else []):
         df[col] = pd.to_numeric(df[col])
-    # This is a source row ID, never a business transaction ID.
+    # Source row ID with the same meaning as the demo sample: the CSV line it came from.
     df['_source_row'] = np.arange(2, len(df) + 2)
     return df
 
 
-def demo_transactions(path, time_boundary, limit=1000):
-    """First records after the training/validation window, without label sampling."""
+def demo_transactions(path, time_boundary, limit=3000):
+    """First records after the training/validation window, without label sampling.
+
+    Default size 3,000: the first 1,000 test-window records contain no fraud at all,
+    so the PCA demo model (trained on normal-only data, threshold from validation F2)
+    can never raise an alert on them. 3,000 keeps the window label-blind and covers
+    the first frauds after the boundary (~500 rows per fraud at the observed rate).
+    """
     parts, count = [], 0
     with pd.read_csv(path, chunksize=30000) as reader:
         for chunk in reader:
             part = chunk.loc[chunk['Time'] > time_boundary]
             if len(part):
                 part = part.iloc[:limit - count].copy()
-                part['_source_row'] = part.index + 2
+                # CSV line number = file line index + 2 (header + 1-based); pandas may
+                # start the index at the chunk offset instead of 0, so never reuse it.
+                offsets = np.arange(chunk.index[0], chunk.index[0] + len(chunk))
+                part['_source_row'] = offsets[part.index.to_numpy() - chunk.index[0]] + 2
                 parts.append(part)
                 count += len(part)
             if count >= limit:
@@ -126,6 +136,39 @@ def threshold_result(base, tau):
     return predict.apply_threshold(base, float(tau))
 
 
+REVIEW_COLUMNS = ['_review_status', '_review_note', '_reviewed_at']
+
+
+def _review_columns(result):
+    out = result.copy()
+    for col in REVIEW_COLUMNS:
+        if col not in out:
+            out[col] = '' if col != '_reviewed_at' else None
+    return out
+
+
+def set_review(result, source_rows, status, note=''):
+    """按 CSV 行号写入人工复核标记（会话内状态，不写数据库）。
+
+    status: 已确认 / 误报 / 待查 / ''（清除）。返回新对象，原结果不动。
+    """
+    out = _review_columns(result)
+    rows = list(source_rows)
+    mask = out['_source_row'].isin(rows)
+    out.loc[mask, '_review_status'] = status
+    out.loc[mask, '_review_note'] = note
+    out.loc[mask, '_reviewed_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    return out
+
+
+def review_counts(result):
+    counts = {'已确认': 0, '误报': 0, '待查': 0, '未复核': 0}
+    status = result['_review_status'] if '_review_status' in result else ''
+    for value, n in pd.Series(status).fillna('').value_counts().items():
+        counts[value if value in counts else '未复核'] += int(n)
+    return counts
+
+
 def export_bytes(result, run_id, input_digest, model_digest):
     out = result.copy()
     out['input_row'] = out['_source_row'] if '_source_row' in out else np.arange(2, len(out) + 2)
@@ -135,7 +178,12 @@ def export_bytes(result, run_id, input_digest, model_digest):
     cols = ['input_row', 'anomaly_score', 'is_suspicious', 'threshold', 'model_version',
             'run_id', 'input_sha256', 'model_sha256']
     cols += [c for c in ('Time', 'Amount', 'Class') if c in out]
-    return out[cols].to_csv(index=False).encode('utf-8-sig')
+    exported = out[cols].copy()
+    if '_review_status' in out:
+        exported['review_status'] = out['_review_status']
+        exported['review_note'] = out['_review_note']
+        exported['reviewed_at'] = out['_reviewed_at']
+    return exported.to_csv(index=False).encode('utf-8-sig')
 
 
 def completed_runs(root):
