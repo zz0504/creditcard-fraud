@@ -31,11 +31,33 @@ class FrontendContracts(unittest.TestCase):
                 ui.read_transactions(raw)
 
     def test_invalid_data_rejected(self):
-        for col, value in [('Amount', -0.5), ('Class', 0.7), ('V1', np.inf)]:
+        for col, value in [('Amount', -0.5), ('Class', 0.7), ('V1', np.inf), ('V1', -np.inf)]:
             invalid = self.df.copy().astype(float)
             invalid.loc[0, col] = value
             with self.assertRaises(ValueError):
                 ui.read_transactions(invalid.to_csv(index=False).encode())
+
+    def test_missing_values_rejected(self):
+        """空单元格（pandas 读成 NaN）不是合法数值，必须在入口拒绝。"""
+        for col in ('V1', 'Amount'):
+            raw = self.df[features.FEATURE_COLS].to_csv(index=False).encode().splitlines(keepends=True)
+            header = raw[0].decode().strip().split(',')
+            row = raw[1].decode().strip().split(',')
+            row[header.index(col)] = ''
+            broken = b''.join([raw[0], (','.join(row) + '\n').encode()] + raw[2:])
+            with self.assertRaises(ValueError, msg=f'{col} 空值应被拒绝'):
+                ui.read_transactions(broken)
+
+    def test_missing_value_text_tokens_rejected(self):
+        """显式写成 nan / NA 的单元格同样拒绝。"""
+        for token in ('nan', 'NaN', 'NA', 'null'):
+            raw = self.df[features.FEATURE_COLS].to_csv(index=False).encode().splitlines(keepends=True)
+            header = raw[0].decode().strip().split(',')
+            row = raw[1].decode().strip().split(',')
+            row[header.index('V2')] = token
+            broken = b''.join([raw[0], (','.join(row) + '\n').encode()] + raw[2:])
+            with self.assertRaises(ValueError, msg=f'{token} 应被拒绝'):
+                ui.read_transactions(broken)
 
     def test_each_model_batch_single_and_reload(self):
         for path in Path(config.MODELS_DIR).glob('*.joblib'):
