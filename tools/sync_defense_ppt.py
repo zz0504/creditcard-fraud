@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-"""把新界面截图与本轮数字同步进答辩 PPT：只改第 3–6、10、12 页，其余保持原样。
-
-用法：python3 tools/sync_defense_ppt.py；截图目录见 SHOTS，可改为你自己的截图。
-"""
+"""把新界面截图与本轮数字同步进答辩 PPT：只改第 3–6、10、12 页，其余保持原样。"""
 import sys
 sys.path[:0] = ['/Users/m17/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/lib/python3.12/site-packages']
 import copy
@@ -151,7 +148,12 @@ def main():
                 set_text(sh, '每轮剔除重构残差最高的约 2% 训练样本再拟合 PCA，共三轮；残差尺度也取自保留样本。')
             elif t.startswith('训练样本混入欺诈后'):
                 set_text(sh, '污染率扫描：崩塌集中在 0.05%–0.1%，修剪后全程稳定')
-    log.append('P10 污染表与结论')
+    # P10 演讲者备注：解释为什么只保留 PCA / PCA-R 两列
+    notes = s.notes_slide.notes_text_frame
+    notes.text = ('本页只列直接拟合 PCA 与迭代修剪 PCA 两列。同一批污染下，孤立森林几乎不受影响'
+                  '（0.057→0.055）但绝对性能低；自编码器显著退化（0.188→0.061）。'
+                  '0.02% 与 0.20% 两档只有 PCA / PCA-R 结果，其余方法未跑，所以不合并成一列。')
+    log.append('P10 演讲者备注')
 
     # ---- P12 结论 ----
     s = slides[11]
