@@ -132,6 +132,62 @@ class GuidedFlow(unittest.TestCase):
         self.assertFalse(at.exception)
 
 
+class UploadModeSwitch(unittest.TestCase):
+    """上传 1 行 -> 切演示 -> 切回上传（同一文件）-> 检测的必须是那 1 行。
+
+    复现自评审：只比较"上次解析过的摘要"时，切回上传模式会把 3,000 笔演示样本当成
+    用户的 1 行 CSV 去检测。这里把完整操作顺序固化成回归用例。
+    """
+
+    def _single_row(self):
+        df = ui.demo_transactions(config.DATA_PATH, config.VAL_TIME_MAX, 1)
+        return df[features.FEATURE_COLS].to_csv(index=False).encode()
+
+    def _open_detect_upload(self, at, raw, name='mine.csv'):
+        at.button(key='nav_交易检测').click().run()
+        at.radio(key='source_mode').set_value('上传 CSV').run()
+        at.file_uploader(key='transaction_file').set_value((name, raw, 'text/csv')).run()
+        self.assertFalse(at.exception)
+
+    def test_switch_back_to_upload_never_detects_demo(self):
+        from streamlit.testing.v1 import AppTest
+        at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py'), default_timeout=120).run()
+        raw = self._single_row()
+        self._open_detect_upload(at, raw)
+        self.assertEqual(len(at.session_state['dataset']), 1)
+        self.assertEqual(at.session_state['source_name'], 'mine.csv')
+        at.radio(key='source_mode').set_value('使用演示数据').run()
+        self.assertEqual(len(at.session_state['dataset']), 3000)
+        at.radio(key='source_mode').set_value('上传 CSV').run()
+        self.assertFalse(at.exception)
+        # 切回上传后、重新上传之前，待检测数据不能是演示样本
+        self.assertIsNone(at.session_state['dataset'])
+        at.file_uploader(key='transaction_file').set_value(('mine.csv', raw, 'text/csv')).run()
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.session_state['dataset']), 1)
+        at.button(key='run_detect').click().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.session_state['result']), 1)
+        self.assertEqual(at.session_state['result_meta']['source_name'], 'mine.csv')
+
+    def test_stale_snapshot_from_demo_overwritten_by_same_file(self):
+        """即使待检测快照被演示样本覆盖，只要传入的还是这个文件，就必须重新解析。"""
+        from streamlit.testing.v1 import AppTest
+        at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py'), default_timeout=120).run()
+        raw = self._single_row()
+        self._open_detect_upload(at, raw)
+        self.assertEqual(len(at.session_state['dataset']), 1)
+        # 模拟"上传 -> 演示 -> 回上传"过程中控件仍持有文件的状态：快照被演示样本覆盖
+        at.radio(key='source_mode').set_value('使用演示数据').run()
+        self.assertEqual(len(at.session_state['dataset']), 3000)
+        at.radio(key='source_mode').set_value('上传 CSV').run()
+        at.session_state['dataset'], at.session_state['input_digest'] = None, None
+        at.session_state['source_name'] = None
+        at.file_uploader(key='transaction_file').set_value(('mine.csv', raw, 'text/csv')).run()
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.session_state['dataset']), 1)
+
+
 class EndToEndFlow(unittest.TestCase):
     def test_demo_queue_threshold_and_model_switch(self):
         from streamlit.testing.v1 import AppTest

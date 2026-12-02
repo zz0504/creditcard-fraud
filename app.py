@@ -66,7 +66,8 @@ REVIEW_STATUSES = ['已确认', '误报', '待查']
 
 DEFAULTS = dict(page='工作台', dataset=None, source_name=None, input_digest=None,
                 result=None, base_scores=None, result_meta=None, selected_model=None,
-                source_mode='使用演示数据', history=[], upload_digest=None, upload_error=None)
+                source_mode='使用演示数据', history=[], upload_digest=None, upload_error=None,
+                upload_error_digest=None)
 for key, value in DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = value
@@ -295,20 +296,35 @@ elif page == '交易检测':
             if uploaded is not None:
                 raw = uploaded.getvalue()
                 digest = ui.digest_bytes(raw)
-                if digest != st.session_state.upload_digest:
+                # 传入的载荷才是真相：先核对它和当前待检测数据是否一致（输入摘要 + 来源名），
+                # 不能只凭"上次解析过的摘要"判断——切到演示数据再切回来时，待检测数据已经
+                # 被演示样本覆盖，只比 upload_digest 会把 1 行 CSV 悄悄检测成 3,000 笔演示样本。
+                stale = digest != st.session_state.input_digest or st.session_state.source_name != uploaded.name
+                if stale:
                     st.session_state.upload_digest = digest
                     try:
-                        st.session_state.upload_error = None
                         candidate = ui.read_transactions(raw)
+                        st.session_state.upload_error = None
                         set_dataset(candidate, digest, uploaded.name)
                     except Exception as exc:
                         st.session_state.upload_error = str(exc)
-                if st.session_state.upload_error:
+                        st.session_state.upload_error_digest = digest
+                        st.session_state.dataset = None
+                        st.session_state.input_digest = None
+                        st.session_state.source_name = None
+                failed = st.session_state.upload_error and st.session_state.upload_error_digest == digest
+                if failed:
                     st.error(f'文件未通过检查：{st.session_state.upload_error}')
                 else:
                     ready = True
             else:
                 st.caption('文件只在本机处理，不上传第三方。')
+                # 没有新文件时，待检测数据不得来自演示样本：否则用户上传后检测到的会是演示数据。
+                if st.session_state.input_digest is not None and st.session_state.source_name == DEMO_LABEL:
+                    st.session_state.dataset = None
+                    st.session_state.input_digest = None
+                    st.session_state.source_name = None
+                    st.session_state.upload_digest = None
         if ready:
             df = st.session_state.dataset
             head = st.columns([1.1, 1.1, 1.1, 1.2])
