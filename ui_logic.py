@@ -29,13 +29,27 @@ def read_transactions(raw):
         text = raw.decode('utf-8-sig')
     except UnicodeDecodeError as exc:
         raise ValueError('请将文件另存为 UTF-8 编码的 CSV 后上传。') from exc
-    headers = next(csv.reader(io.StringIO(text)), [])
+    rows = list(csv.reader(io.StringIO(text)))
+    if not rows:
+        raise ValueError('文件为空。请上传包含交易记录的 CSV。')
+    headers = rows[0]
     if len(headers) != len(set(headers)):
         raise ValueError('文件包含重复列名，请确保每个特征只出现一次。')
+    # 逐行核对字段数：pandas 会把多余字段并进最后一列（29 列表头配 30 个值时 Amount
+    # 被静默读成拼接结果，"1" 变 "2"、"29" 变 "999"），列数不一致必须在入口拒绝。
+    bad_rows = [i + 2 for i, row in enumerate(rows[1:]) if row and len(row) != len(headers)]
+    if bad_rows:
+        first = rows[bad_rows[0] - 1]
+        raise ValueError(f'第 {bad_rows[:10]} 行的字段数与表头不一致（表头 {len(headers)} 列，'
+                         f'该行 {len(first)} 列）。请检查是否有缺列、多列或未加引号的逗号后重新导出。')
+    if not any(row for row in rows[1:]):
+        raise ValueError('文件只有表头，没有交易记录。')
     try:
         df = pd.read_csv(io.StringIO(text))
     except (pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         raise ValueError('无法读取 CSV，请检查分隔符及每行的列数。') from exc
+    if len(df.columns) != len(headers):
+        raise ValueError(f'读入列数（{len(df.columns)}）与表头列数（{len(headers)}）不一致，请检查文件格式。')
     predict.check_columns(df)
     for col in features.FEATURE_COLS + (['Class'] if 'Class' in df else []):
         df[col] = pd.to_numeric(df[col])

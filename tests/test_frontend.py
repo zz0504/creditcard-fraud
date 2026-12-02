@@ -59,6 +59,34 @@ class FrontendContracts(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f'{token} 应被拒绝'):
                 ui.read_transactions(broken)
 
+    def test_column_count_mismatch_rejected(self):
+        """29 列表头配 30 个值时 pandas 会把多余值并进 Amount（"29"→"999"），必须逐行拒绝。"""
+        base = self.df[features.FEATURE_COLS]
+        header = ','.join(base.columns)
+        body = '\n'.join(','.join(str(v) for v in r) for r in base.values)
+        for extra in (',999', ):
+            raw = (header + '\n' + body.splitlines()[0] + extra + '\n').encode()
+            with self.assertRaises(ValueError) as cm:
+                ui.read_transactions(raw)
+            self.assertIn('第 [2] 行', str(cm.exception))
+            self.assertIn('30 列', str(cm.exception))
+        short = (header + '\n' + ','.join(body.splitlines()[0].split(',')[:-1]) + '\n').encode()
+        with self.assertRaises(ValueError) as cm:
+            ui.read_transactions(short)
+        self.assertIn('28 列', str(cm.exception))
+        header_only = (header + '\n').encode()
+        with self.assertRaises(ValueError):
+            ui.read_transactions(header_only)
+
+    def test_quoted_fields_still_valid(self):
+        base = self.df[features.FEATURE_COLS]
+        vals = ['0.1'] * len(base.columns)
+        vals[0], vals[-1] = '"1.5"', '"29.99"'
+        raw = ','.join(base.columns) + '\n' + ','.join(vals) + '\n'
+        parsed = ui.read_transactions(raw.encode())
+        self.assertEqual(len(parsed), 1)
+        self.assertAlmostEqual(float(parsed['Amount'].iloc[0]), 29.99)
+
     def test_each_model_batch_single_and_reload(self):
         for path in Path(config.MODELS_DIR).glob('*.joblib'):
             with self.subTest(model=path.name):

@@ -120,6 +120,7 @@ def main():
     tbl = tbl_shape.table
     rows = [['污染比例', 'PCA 测试 AP（3 种子均值）', 'PCA-R 测试 AP（3 种子均值）'],
             ['0', '0.7277', '0.6458'],
+            ['0.02%（34 笔）', '0.7255', '0.6449'],
             ['0.05%（85 笔）', '0.528（0.306–0.689）', '0.647'],
             ['0.10%（170 笔）', '0.005', '0.650'],
             ['0.20%（340 笔）', '0.002', '0.650']]
@@ -134,16 +135,16 @@ def main():
     while len(tbl.rows) > len(rows):
         tbl._tbl.remove(tbl.rows[len(tbl.rows) - 1]._tr)
     # 5 行表格：整体上移并压缩行高，给下方说明留出空间（原表 4 行，每行约 580K EMU）
-    if len(rows) == 5:
-        tbl_shape.top = Emu(int(tbl_shape.top) - 160000)
-        tbl_shape.height = Emu(5 * 400000)
+    if len(rows) == 6:
+        tbl_shape.top = Emu(int(tbl_shape.top) - 220000)
+        tbl_shape.height = Emu(6 * 330000)
         for r in tbl.rows:
-            r.height = Emu(400000)
+            r.height = Emu(330000)
     for sh in s.shapes:
         if sh.has_text_frame:
             t = sh.text_frame.text.strip()
             if t.startswith('混入 170 笔时'):
-                set_text(sh, '崩塌区间 0.05%–0.1%：85 笔时三种子跨度 0.306–0.689，170 笔稳定崩塌到 0.005；修剪后五档均保持 0.645–0.650。')
+                set_text(sh, '轻微污染几乎无损（0.02% 时 0.7255），崩塌集中在 0.05%–0.1%（85 笔三种子跨度 0.306–0.689，170 笔稳定崩塌到 0.005）；修剪后五档均保持 0.645–0.650。')
             elif t.startswith('每轮剔除'):
                 set_text(sh, '每轮剔除重构残差最高的约 2% 训练样本再拟合 PCA，共三轮；残差尺度也取自保留样本。')
             elif t.startswith('训练样本混入欺诈后'):

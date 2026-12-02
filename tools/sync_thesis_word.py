@@ -9,18 +9,19 @@ import sys
 sys.path[:0] = ['/Users/m17/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/python/lib/python3.12/site-packages']
 import copy
 import re
-import mapping
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
 from docx.text.paragraph import Paragraph
 
+PROJ = '/Users/m17/Documents/Trae-CN/default/creditcard_fraud/codex审计/20261104-实施/论文全文.md'
+WORD = '/Users/m17/Documents/ChatGPT/New project 8/答辩材料/评审修订版/论文全文（评审修订版）.docx'
 OUT = '/Users/m17/Documents/ChatGPT/New project 8/答辩材料/评审修订版/论文全文（评审修订版_本轮数字修订）.docx'
 IMG_DIR = '/Users/m17/Documents/Trae-CN/default/creditcard_fraud/codex审计/20261104-实施/'
 
 
-def md_blocks(path=mapping.PROJ):
+def md_blocks(path=PROJ):
     out, cur_title, cur_level, buf = [], None, None, []
     for line in open(path, encoding='utf-8').read().split('\n'):
         m = re.match(r'^(#{1,3}) (.+)$', line)
@@ -98,7 +99,7 @@ def _spacer(parent, tpl, text):
 
 def main(dry):
     blocks = md_blocks()
-    d = Document(mapping.WORD)
+    d = Document(WORD)
     paras = list(d.paragraphs)
     log = []
 
@@ -106,10 +107,13 @@ def main(dry):
     def find(prefix, start=0):
         return next(i for i in range(start, len(paras)) if paras[i].text.strip().startswith(prefix))
 
+    def _level(para):
+        name = para.style.name
+        return int(name.split()[-1]) if name.startswith('Heading') else None
+
     s49 = find('4.9 ')
     end49 = next(j for j in range(s49 + 1, len(paras))
-                 if paras[j].style.name == 'Heading 1' or (paras[j].style.name == 'Heading 2'
-                                                          and paras[j].text.strip().startswith('4.10')))
+                 if (_level(paras[j]) is not None and _level(paras[j]) <= 2))
     h2, h2_idx = paras[s49], s49
     h3_tpl = next(p for p in paras[s49:end49] if p.style.name == 'Heading 3')
     body_tpl = next(p for p in paras[s49:end49] if p.style.name in ('Body Text', 'First Paragraph'))
@@ -147,9 +151,18 @@ def main(dry):
 
     # ---------- 删除旧 4.9 内容，保留 4.9 标题段落作为锚点 ----------
     anchor = h2
-    for j in range(end49 - 1, s49, -1):
-        el = paras[j]._element
-        el.getparent().remove(el)
+    body_children = list(d.element.body.iterchildren())
+    start_el = h2._element
+    end_el = paras[end49]._element if end49 < len(paras) else None
+    removing = False
+    for child in body_children:
+        if child is start_el:
+            removing = True
+            continue
+        if end_el is not None and child is end_el:
+            break
+        if removing and child.getparent() is d.element.body:
+            d.element.body.remove(child)
     replace_text(h2, new_nodes[0][1])
     cursor_el = h2._element          # 最后插入的元素，下一个元素接在它后面
     parent = h2._parent
@@ -211,51 +224,107 @@ def main(dry):
             first = old_text.split('（2）')[0].rstrip('；') + '；'
             new = first + new[new.index('（2）'):]
         i = next(k for k, p in enumerate(d.paragraphs) if p.text.strip().startswith(key))
-        replace_text(d.paragraphs[i], clean(new))
+        replace_text(d.paragraphs[i], clean(new).replace('\n', ''))
         log.append(('replaced', f'[{i}] {title} 结果段'))
 
     # 5.1 / 2.2.1：整节替换为项目论文正文（这两节本轮没有文字重写差异）
-    for title in ('5.1 本文工作总结', '2.2.1 孤立森林'):
-        src = [clean(p) for p in body_of(blocks, title.split(' ')[0] if title.startswith('5.1') else '2.2.1')]
-        start, stop = paragraphs_in_word_section(title)
+    # 注意：2.2.1 是 Heading 3，不能把它当成 Heading 2 的叶子小节——那样会把
+    # 同级的 2.2.2/2.2.3/2.2.4 一并删掉（曾因此丢了三节理论）。
+    def exact_section_bounds(title):
+        idx = next(k for k, p in enumerate(d.paragraphs) if p.text.strip() == title)
+        level = int(d.paragraphs[idx].style.name.split()[-1])
+        stop = len(d.paragraphs)
+        for k in range(idx + 1, len(d.paragraphs)):
+            name = d.paragraphs[k].style.name
+            if name.startswith('Heading') and int(name.split()[-1]) <= level:
+                stop = k
+                break
+        return idx, stop, level
+
+    def append_md_block(anchor_para, raw_para, raw_text):
+        """按 Markdown 块类型追加：公式/列表/引用/普通段落，避免把 LaTeX 源码当正文。"""
+        lines = [ln for ln in raw_text.split('\n')]
+        chunks, cur = [], []
+        for ln in lines:
+            if ln.strip().startswith('$$') or ln.strip().startswith('- ') or ln.strip().startswith('|'):
+                if cur:
+                    chunks.append(' '.join(cur).strip()); cur = []
+                chunks.append(ln)
+            else:
+                cur.append(ln)
+        if cur:
+            chunks.append(' '.join(cur).strip())
+        out = anchor_para
+        for chunk in chunks:
+            is_math = chunk.strip().startswith('$$')
+            node = copy.deepcopy(raw_para._element)
+            para = Paragraph(node, out._parent)
+            replace_text(para, chunk.strip())
+            out._element.addnext(node)
+            if is_math:
+                para.style = d.styles['Normal']
+                para.alignment = 1
+            else:
+                para.style = raw_para.style
+            out = para
+        return out
+
+    for title in ('5.1 本文工作总结', '2.2.1 孤立森林（Isolation Forest）'):
+        md_title = '5.1' if title.startswith('5.1') else '2.2.1'
+        src = body_of(blocks, md_title)
+        start, stop, level = exact_section_bounds(title)
+        protected = [d.paragraphs[j]._element for j in range(start + 1, stop)]  # 保留公式等非 md 段落
         tpl = d.paragraphs[start + 1]
         for j in range(stop - 1, start, -1):
             el = d.paragraphs[j]._element
             el.getparent().remove(el)
         anchor = d.paragraphs[start]
-        for text in src:
-            node = copy.deepcopy(tpl._element)
-            anchor._element.addnext(node)
-            para = Paragraph(node, anchor._parent)
-            para.style = tpl.style
-            replace_text(para, text)
-            anchor = para
-        log.append(('rebuilt', f'{title}：{len(src)} 段'))
+        for raw in src:
+            if raw.strip().startswith('$$'):
+                # 公式原样保留（若原节里有），避免再次出现 LaTeX 源码
+                for el in protected:
+                    if '$$' in ''.join(t.text or '' for t in el.iter() if t.tag.endswith('}t')):
+                        anchor._element.addnext(el)
+                        anchor = Paragraph(el, anchor._parent)
+                        break
+                continue
+            anchor = append_md_block(anchor, tpl, clean(raw))
+        log.append(('rebuilt', f'{title}（Heading {level}）：{len(src)} 块'))
 
-    # 测试计数：送达版写 73，实际 8 套共 77 项；只改数字，措辞沿用送达版
+    # 表号重排：正文新增 表 4-14（污染×预算），原“表 4-14 数据量-性能-成本”顺延为 4-15
+    for para in d.paragraphs:
+        if para.text.strip().startswith('表 4-14') and '数据量' in para.text:
+            replace_text(para, para.text.replace('表 4-14', '表 4-15', 1))
+            log.append(('renumber', '表 4-14 数据量-性能-成本 → 表 4-15'))
+        elif '表 4-14' in para.text and '数据量' in para.text:
+            replace_text(para, para.text.replace('表 4-14', '表 4-15'))
+
+    # 测试计数：历史版本写过 72/73/77/79，当前 8 套共 81 项；只改数字，措辞沿用送达版
     cnt = 0
-    import re as _re
+    OLD_COUNTS = ('72 项', '73 项', '77 项', '79 项')
     def _fix(text):
-        return text.replace('72 项', '77 项').replace('73 项', '77 项')
+        for old in OLD_COUNTS:
+            text = text.replace(old, '81 项')
+        return text
     for para in d.paragraphs:
         full = para.text
-        if '72 项' in full or '73 项' in full:
+        if any(x in full for x in OLD_COUNTS):
             replace_text(para, _fix(full))
             cnt += 1
     for table in d.tables:
         for row in table.rows:
             for cell in row.cells:
                 for para in cell.paragraphs:
-                    for run in para.runs:
-                        if '72 项' in run.text or '73 项' in run.text:
-                            run.text = _fix(run.text); cnt += run.text.count('77 项')
-    # 前端契约一行：8 -> 13（新增加演示窗口/复核标记/上传模式切换用例）
+                    if any(x in para.text for x in OLD_COUNTS):
+                        replace_text(para, _fix(para.text))
+                        cnt += 1
+    # 前端契约一行：历史值 8/13/15 -> 17（补演示窗口、复核标记、上传模式切换、缺失值、列数校验用例）
     for table in d.tables:
         for row in table.rows:
             cells = [c.text.strip() for c in row.cells]
-            if cells and cells[0] == '前端契约' and len(cells) > 1 and cells[1] == '8':
+            if cells and cells[0] == '前端契约' and len(cells) > 1 and cells[1] in ('8', '13', '15'):
                 for run in row.cells[1].paragraphs[0].runs:
-                    run.text = '13'
+                    run.text = '17'
                 cnt += 1
     log.append(('count', f'测试计数替换 {cnt} 处'))
 
