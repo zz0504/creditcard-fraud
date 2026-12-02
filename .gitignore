@@ -18,3 +18,6 @@ outputs_run.log
 codex审计/*
 !codex审计/20261104-实施/
 fresh-projects/
+
+# 改动前代码快照（本地保留，不入库）
+.backups/

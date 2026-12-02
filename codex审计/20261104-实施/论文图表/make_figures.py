@@ -25,6 +25,14 @@ plt.rcParams.update({
 })
 R = lambda name: pd.read_csv(os.path.join(RES, name))
 
+def _latest_ext(runs_dir):
+    """扩展实验目录取最新一次运行（outputs/contamination_ext/<时间戳>）。"""
+    root = os.path.join(os.path.dirname(runs_dir), "contamination_ext")
+    if not os.path.isdir(root):
+        raise SystemExit(f"缺少扩展实验结果：{root}；先运行 python experiment_contamination_ext.py")
+    return sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))[-1]
+
+
 # ---------------- 图 4-5 V-only 选维曲线 ----------------
 df = R("pca_v_dim_grid.csv")
 fig, ax = plt.subplots(figsize=(6.4, 4))
@@ -45,27 +53,69 @@ ax.set_title("仅 V 特征 PCA 的维数选择曲线")
 fig.savefig(os.path.join(OUT, "fig4_5.png"))
 plt.close(fig)
 
-# ---------------- 图 4-6 训练污染敏感度 ----------------
-df = R("train_pollution.csv")
-x = [0.0, 0.05, 0.1]
+# ---------------- 图 4-6 训练污染敏感度（五档扫描 + 种子离散 + 修剪比例） ----------------
+# 左图读冻结 run（0/0.05%/0.1% 四方法对照，与论文表 4-12 的 IF/AE 行一致）；
+# 右图与中图读扩展实验 outputs/contamination_ext/ 的 E1/E3 结果（新增档位与敏感性）。
+EXT = os.environ.get("CONTAM_EXT_DIR") or os.path.join(
+    os.path.dirname(RUN), "..", "contamination_ext", _latest_ext(os.path.dirname(RUN)))
+EXT = os.path.normpath(EXT)
+df_ext = pd.read_csv(os.path.join(EXT, "e1_contamination_sweep.csv"))
+df_trim = pd.read_csv(os.path.join(EXT, "e3_trim_sensitivity.csv"))
+df_frozen = R("train_pollution.csv")
+
+fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15.5, 4.4))
+
+# (1) 冻结 run：四种方法在 0/0.05%/0.1% 三档
+xs3 = [0, 0.05, 0.1]
 series = {"PCA(n=26,标准化)": ("o-", "#d62728"), "PCA-R(迭代修剪)": ("s-", "#1f77b4"),
           "IF-full": ("^--", "#2ca02c"), "AE(8维,seed42)": ("v--", "#9467bd")}
-fig, ax = plt.subplots(figsize=(6.4, 4))
 for model, (style, color) in series.items():
-    g = df[df["model"] == model].sort_values("n_fraud_mixed")
-    ax.plot(x, g["test_ap"], style, color=color, label=model, markersize=6)
-ax.set_yscale("log")
-ax.set_xlabel("训练集混入欺诈比例（%）")
-ax.set_ylabel("测试 AP（对数刻度）")
-ax.set_xticks(x)
-ax.legend(loc="center left", fontsize=9)
-ax.set_title("训练污染比例对各方法测试 AP 的影响")
-for xi, txt in zip(x, ["0.728", "0.590", "0.005"]):
-    ax.annotate(txt, xy=(xi, float(df[(df["model"] == "PCA(n=26,标准化)") &
-                                      (df["n_fraud_mixed"] == ({0: 0, 1: 85, 2: 170}[x.index(xi)]))]
-                                      ["test_ap"].iloc[0])),
-                xytext=(0, -14), textcoords="offset points", fontsize=8.5,
-                color="#d62728", ha="center")
+    g = df_frozen[df_frozen["model"] == model].sort_values("n_fraud_mixed")
+    ax1.plot(xs3, g["test_ap"], style, color=color, label=model, markersize=6)
+pca3 = df_frozen[df_frozen["model"] == "PCA(n=26,标准化)"].sort_values("n_fraud_mixed")
+for xi, yi, txt in zip(xs3, pca3["test_ap"], ["0.728", "0.590", "0.005"]):
+    ax1.annotate(txt, xy=(xi, yi), xytext=(0, -14), textcoords="offset points",
+                 fontsize=8.5, color="#d62728", ha="center")
+ax1.set_yscale("log")
+ax1.set_xticks(xs3)
+ax1.set_xlabel("训练集混入欺诈比例（%）")
+ax1.set_ylabel("测试 AP（对数刻度）")
+ax1.legend(loc="center left", fontsize=8.5)
+ax1.set_title("(a) 四方法三档对照（冻结 run）", fontsize=11)
+
+# (2) 扩展扫描：五档、三个污染种子，均值为线、范围为例影
+pca = df_ext[df_ext["model"] == "PCA(n=26)"]
+rob = df_ext[df_ext["model"] == "PCA-R(3×2%)"]
+for sub, style, color, label in ((pca, "o-", "#d62728", "PCA(n=26)"),
+                                 (rob, "s-", "#1f77b4", "PCA-R(3×2%)")):
+    g = sub.groupby("frac")["test_ap"].agg(["mean", "min", "max"]).reset_index()
+    fx = g["frac"] * 100
+    ax2.fill_between(fx, g["min"], g["max"], color=color, alpha=0.15, lw=0)
+    ax2.plot(fx, g["mean"], style, color=color, label=label, markersize=6)
+    for xi, yi in zip(fx, g["mean"]):
+        ax2.annotate(f"{yi:.3f}", xy=(xi, yi), xytext=(0, 6 if color == "#d62728" else -14),
+                     textcoords="offset points", fontsize=7.5, color=color, ha="center")
+ax2.set_yscale("log")
+ax2.set_ylim(7e-4, 1.6)
+ax2.set_xlabel("训练集混入欺诈比例（%）")
+ax2.set_ylabel("测试 AP（对数刻度）")
+ax2.legend(loc="lower left", fontsize=8.5)
+ax2.set_title("(b) 五档扫描：线为 3 种子均值，例影为最小–最大", fontsize=11)
+
+# (3) 修剪比例敏感性：干净 vs 0.1% 污染
+for scene, style, color in (("干净", "o-", "#2ca02c"), ("0.1% 污染", "s-", "#d62728")):
+    g = df_trim[df_trim["scene"] == scene].sort_values("trim")
+    ax3.plot(g["trim"] * 100, g["test_ap"], style, color=color, label=scene, markersize=6)
+ax3.axvline(2.0, color="#7f7f7f", ls=":", lw=1)
+ax3.annotate("预注册 2%", xy=(2.0, 0.0), xytext=(2.6, 0.0), textcoords=("data", "axes fraction"),
+             fontsize=8, color="#555555")
+ax3.set_xlabel("每轮修剪比例（%）")
+ax3.set_ylabel("测试 AP")
+ax3.set_xticks([0.5, 1, 2, 5, 10])
+ax3.legend(loc="upper right", fontsize=8.5)
+ax3.set_title("(c) 修剪比例敏感性（种子 200）", fontsize=11)
+
+fig.tight_layout()
 fig.savefig(os.path.join(OUT, "fig4_6.png"))
 plt.close(fig)
 
